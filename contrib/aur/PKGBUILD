@@ -84,6 +84,9 @@ package() {
   install -d "$pkgdir/usr/lib/systemd/user/graphical-session.target.wants"
   ln -s ../midgard-notifications.service \
     "$pkgdir/usr/lib/systemd/user/graphical-session.target.wants/midgard-notifications.service"
+  # The settings page that ivaldi, the Midgard settings app, draws.
+  install -Dm644 contrib/pages/notifications.toml \
+    "$pkgdir/usr/share/midgard/pages/notifications.toml"
   install -Dm644 LICENSE-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
   install -Dm644 LICENSE-APACHE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
 }

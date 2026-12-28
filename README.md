@@ -180,6 +180,24 @@ critical-bypasses-dnd = true
 # [notifications.apps] is reserved for per-app rules and is ignored for now.
 ```
 
+### Settings page
+
+The app ships a settings page file, `contrib/pages/notifications.toml`.
+[ivaldi](https://github.com/MidgardDesktop/ivaldi), the Midgard settings app,
+reads it and draws a "Notifications" page for the three settings above. The
+Arch package installs it as `/usr/share/midgard/pages/notifications.toml`. If
+you installed by hand, copy it to `~/.local/share/midgard/pages/`. `ivaldi`
+looks for page files when it starts.
+
+After a change to the file, check it with an `ivaldi` that has page files:
+
+```bash
+ivaldi check-page contrib/pages/notifications.toml
+```
+
+`cargo test` checks that its keys, ranges and defaults are the ones the daemon
+uses.
+
 ### History limits
 
 History has two firm limits:

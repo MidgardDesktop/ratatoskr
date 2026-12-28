@@ -366,6 +366,105 @@ mod tests {
         assert_eq!(file.startup_report(), Vec::<String>::new());
     }
 
+    /// The page that `ivaldi` draws these settings from.
+    const PAGE: &str = include_str!("../contrib/pages/notifications.toml");
+
+    /// The controls of [`PAGE`], over all its sections.
+    fn page_controls() -> Vec<Table> {
+        let page: Table = PAGE.parse().expect("the page file is TOML");
+        assert_eq!(page["table"].as_str(), Some(TABLE));
+        page.get("section")
+            .and_then(|sections| sections.as_array())
+            .into_iter()
+            .flatten()
+            .flat_map(|section| section["control"].as_array().expect("controls"))
+            .map(|control| control.as_table().expect("a control").clone())
+            .collect()
+    }
+
+    /// The settings the daemon gets from a table with only this key.
+    fn settings_with(key: &str, value: toml::Value) -> Settings {
+        Settings::from_table(&Table::from_iter([(key.to_string(), value)]))
+    }
+
+    #[test]
+    fn the_settings_page_offers_every_setting_with_its_type_and_default() {
+        // Names every field, so a new setting does not compile until it is
+        // added here and to the page.
+        let NotificationsConfig {
+            dnd_default,
+            history_cap,
+            critical_bypasses_dnd,
+        } = NotificationsConfig::default();
+        let expected = [
+            (
+                "critical-bypasses-dnd",
+                "toggle",
+                critical_bypasses_dnd.into(),
+            ),
+            ("dnd-default", "toggle", dnd_default.into()),
+            (
+                "history-cap",
+                "integer",
+                toml::Value::from(history_cap as i64),
+            ),
+        ];
+
+        let mut offered: Vec<_> = page_controls()
+            .iter()
+            .map(|control| {
+                (
+                    control["key"].as_str().expect("a key").to_string(),
+                    control["type"].as_str().expect("a type").to_string(),
+                    control["default"].clone(),
+                )
+            })
+            .collect();
+        offered.sort_by(|a, b| a.0.cmp(&b.0));
+
+        assert_eq!(
+            offered,
+            expected.map(|(key, kind, default)| (key.to_string(), kind.to_string(), default))
+        );
+    }
+
+    #[test]
+    fn each_control_of_the_settings_page_changes_a_setting() {
+        for control in page_controls() {
+            let key = control["key"].as_str().expect("a key");
+            // A value that is not the default, so a key the code does not
+            // read leaves the settings as they were.
+            let other = match &control["default"] {
+                toml::Value::Boolean(on) => toml::Value::from(!on),
+                toml::Value::Integer(number) => toml::Value::from(number - 1),
+                default => panic!("{key}: no other value for {default}"),
+            };
+            let settings = settings_with(key, other);
+            assert_ne!(settings.config, NotificationsConfig::default(), "{key}");
+            assert_eq!(settings.warnings, Vec::<String>::new(), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_ranges_of_the_settings_page_are_the_ones_the_code_takes() {
+        let mut ranges = 0;
+        for control in page_controls() {
+            if control["type"].as_str() != Some("integer") {
+                continue;
+            }
+            ranges += 1;
+            let key = control["key"].as_str().expect("a key");
+            let end = |name: &str| control[name].as_integer().expect("an end of the range");
+            let (min, max) = (end("min"), end("max"));
+            let warnings = |number: i64| settings_with(key, number.into()).warnings.len();
+            assert_eq!(warnings(min), 0, "{key} = {min}");
+            assert_eq!(warnings(max), 0, "{key} = {max}");
+            assert_eq!(warnings(min - 1), 1, "{key} = {}", min - 1);
+            assert_eq!(warnings(max + 1), 1, "{key} = {}", max + 1);
+        }
+        assert_eq!(ranges, 1, "history-cap has a range");
+    }
+
     #[test]
     fn the_defaults_are_the_documented_ones() {
         assert_eq!(
