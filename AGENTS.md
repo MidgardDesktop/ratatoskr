@@ -253,9 +253,14 @@ session. Surfaces do draw on one (confirmed by Jordan, 2026-12-25).
   plain thread without a runtime.
 - **Two surface roles**, both `Layer::Overlay`, exclusive zone 0, anchored
   Top|Right:
-  - `Toasts`: exists only while the stack is non-empty,
-    `KeyboardInteractivity::None`, respawn-to-resize on count change
-    (capture's `sync_toast_surface` pattern).
+  - `Toasts`: exists only while the stack is non-empty and the centre is
+    closed, `KeyboardInteractivity::None`, respawn-to-resize on count change
+    (capture's `sync_toast_surface` pattern). Both surfaces share a corner,
+    so an open centre unmaps the toasts. The stack is untouched: clocks keep
+    running, expiry still sends `NotificationClosed(id, 1)`, and what is left
+    is shown when the centre closes. Every path that opens or closes the
+    centre must call `sync_toast_surface`. Unmapping sends no hover-leave, so
+    that function also releases a hovered card.
   - `Centre`: exists only while open, `KeyboardInteractivity::OnDemand`,
     closes on Escape and focus loss, height hugs content via a pure
     `centre_height(theme, &model)` clamped to `output_height − 98`.
