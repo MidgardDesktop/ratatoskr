@@ -71,7 +71,7 @@
 use std::time::{Duration, Instant};
 
 use iced::widget::{Space, column, container, image, mouse_area, progress_bar, row, text};
-use iced::{Center, Element, Length, Subscription};
+use iced::{Center, Element, Length, Padding, Subscription};
 use midgard::theme::{BEHAVIOUR, TypeRole};
 use midgard::{Chrome, ColorExt, Theme};
 
@@ -610,12 +610,29 @@ pub fn card_view<'a>(
         ))
         .into()
     } else {
-        card.style(midgard::style::container::notification_card(
-            theme,
-            Chrome::Shell,
-            alpha,
-        ))
-        .into()
+        card.style(card_style(theme, alpha)).into()
+    }
+}
+
+/// The normal card's style: `libmidgard`'s own, without a border where the
+/// theme has no outline.
+///
+/// **A see-through border (teaching note).** `libmidgard` gives a theme with
+/// `outline = "none"` a transparent border one hairline wide. The `wgpu`
+/// renderer mixes the card's outermost pixel into the border's color, so a
+/// transparent one cuts a 1 px hole all round the card, and the desktop shows
+/// through it as a pale line. The test is on the theme's outline, not the
+/// faded color, so that an outline which is only fading keeps its width.
+fn card_style(theme: &Theme, alpha: f32) -> impl Fn(&iced::Theme) -> container::Style + use<> {
+    let themed = midgard::style::container::notification_card(theme, Chrome::Shell, alpha);
+    let no_outline = theme.ground(Chrome::Shell).elevation.overlay.outline.a == 0;
+
+    move |iced_theme| {
+        let mut style = themed(iced_theme);
+        if no_outline {
+            style.border.width = 0.0;
+        }
+        style
     }
 }
 
@@ -661,20 +678,35 @@ fn icon_tile<'a>(theme: &Theme, notification: &Notification, alpha: f32) -> Elem
 /// the same
 /// height when this card has no rule (see [`life_fraction`]) — the empty
 /// strip is what keeps an urgent card exactly as tall as a normal one.
+///
+/// **A rounded card (teaching note).** The card's `clip(true)` cuts to a
+/// rectangle, not to the rounded shape, so a rule across the full width shows
+/// outside the bottom corners. The rule therefore runs along the flat part of
+/// the edge only, one `radius.card` in from each side. Its empty track is not
+/// painted there either: it would leave a pale line where the time has run
+/// out. A square card (radius 0) keeps the full width and the track.
 fn life_rule<'a>(theme: &Theme, life: Option<f32>, alpha: f32) -> Element<'a, Message> {
     let girth = theme.sizes.life_rule;
-    match life {
-        Some(remaining) => progress_bar(0.0..=1.0, remaining)
-            .length(Length::Fill)
-            .girth(Length::Fixed(girth))
-            .style(midgard::style::notification::life_rule(
-                theme,
-                Chrome::Shell,
-                alpha,
-            ))
-            .into(),
-        None => Space::new().height(Length::Fixed(girth)).into(),
-    }
+    let Some(remaining) = life else {
+        return Space::new().height(Length::Fixed(girth)).into();
+    };
+
+    let corner = theme.geometry.radius.card;
+    let themed = midgard::style::notification::life_rule(theme, Chrome::Shell, alpha);
+    let rule = progress_bar(0.0..=1.0, remaining)
+        .length(Length::Fill)
+        .girth(Length::Fixed(girth))
+        .style(move |iced_theme: &iced::Theme| {
+            let mut style = themed(iced_theme);
+            if corner > 0.0 {
+                style.background = iced::Color::TRANSPARENT.into();
+            }
+            style
+        });
+
+    container(rule)
+        .padding(Padding::ZERO.left(corner).right(corner))
+        .into()
 }
 
 /// Style guide §8's optional buttons at rest, one per non-`"default"`
@@ -709,6 +741,8 @@ fn pills_row<'a>(
 #[cfg(test)]
 mod tests {
     use std::time::SystemTime;
+
+    use midgard::theme::Mode;
 
     use super::*;
 
@@ -1238,5 +1272,188 @@ mod tests {
             None,
             "the card the pointer was on just left the screen"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // The card's outline
+    // ------------------------------------------------------------------
+
+    fn styled(theme: &Theme, alpha: f32) -> container::Style {
+        card_style(theme, alpha)(&iced::Theme::Light)
+    }
+
+    fn upstream(theme: &Theme, alpha: f32) -> container::Style {
+        midgard::style::container::notification_card(theme, Chrome::Shell, alpha)(
+            &iced::Theme::Light,
+        )
+    }
+
+    /// Fully shown, part way through a fade and as good as gone.
+    const ALPHAS: [f32; 3] = [1.0, 0.5, 0.001];
+
+    #[test]
+    fn a_card_whose_theme_has_no_outline_has_no_border_width() {
+        for theme in [Theme::classic(Mode::Light), Theme::classic(Mode::Dark)] {
+            for alpha in ALPHAS {
+                let mut expected = upstream(&theme, alpha);
+                expected.border.width = 0.0;
+
+                assert_eq!(styled(&theme, alpha), expected, "alpha {alpha}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_whose_theme_has_an_outline_keeps_it_while_it_fades() {
+        for theme in [Theme::index(Mode::Light), Theme::index(Mode::Dark)] {
+            for alpha in ALPHAS.into_iter().chain([0.0]) {
+                let style = styled(&theme, alpha);
+
+                assert_eq!(style.border.width, theme.geometry.stroke.hairline);
+                assert_eq!(style, upstream(&theme, alpha), "alpha {alpha}");
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // The life rule, in pixels
+    // ------------------------------------------------------------------
+
+    /// A card drawn offscreen by the software renderer: RGBA bytes, row by
+    /// row, at an output scale.
+    struct Pixels {
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+    }
+
+    fn draw_card(theme: &Theme, life: Option<f32>, scale: f32) -> Pixels {
+        use iced::advanced::Layout;
+        use iced::advanced::layout::Limits;
+        use iced::advanced::renderer::{Headless, Style};
+        use iced::advanced::widget::Tree;
+
+        let notification = notification(1, Urgency::Normal, -1);
+        let size = iced::Size::new(
+            theme.sizes.notification_card_width,
+            card_height(theme, &notification),
+        );
+        // The software renderer, so that the test needs no GPU.
+        let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("a software renderer");
+
+        let mut view = card_view(theme, &notification, 1.0, life);
+        let mut tree = Tree::new(view.as_widget());
+        let node =
+            view.as_widget_mut()
+                .layout(&mut tree, &renderer, &Limits::new(iced::Size::ZERO, size));
+        view.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &iced::Theme::Light,
+            &Style {
+                text_color: iced::Color::BLACK,
+            },
+            Layout::new(&node),
+            iced::mouse::Cursor::Unavailable,
+            &iced::Rectangle::with_size(size),
+        );
+
+        let width = (size.width * scale).round() as u32;
+        let height = (size.height * scale).round() as u32;
+        // A background no theme paints, so the card's own shape stands out.
+        let rgba = renderer.screenshot(
+            iced::Size::new(width, height),
+            scale,
+            iced::Color::from_rgb8(0, 255, 0),
+        );
+        Pixels {
+            rgba,
+            width,
+            height,
+        }
+    }
+
+    /// The columns and the rows of every pixel that the life rule changes:
+    /// the difference from the same card without a rule.
+    fn painted_by_rule(theme: &Theme, life: f32, scale: f32) -> Vec<(u32, u32)> {
+        let with = draw_card(theme, Some(life), scale);
+        let without = draw_card(theme, None, scale);
+        with.rgba
+            .chunks(4)
+            .zip(without.rgba.chunks(4))
+            .zip((0..with.height).flat_map(|y| (0..with.width).map(move |x| (x, y))))
+            .filter_map(|((a, b), at)| (a != b).then_some(at))
+            .collect()
+    }
+
+    const SCALES: [f32; 4] = [1.0, 1.2, 1.5, 2.0];
+
+    /// Early, middle and late in the countdown. The last two leave a rule
+    /// shorter than Classic's corner radius.
+    const LIVES: [f32; 5] = [1.0, 0.8, 0.5, 0.05, 0.02];
+
+    #[test]
+    fn a_rounded_card_paints_its_life_rule_only_between_its_corners() {
+        for theme in [Theme::classic(Mode::Light), Theme::classic(Mode::Dark)] {
+            let radius = theme.geometry.radius.card;
+            let flat = theme.sizes.notification_card_width - 2.0 * radius;
+            assert!(flat * 0.05 < radius, "the short rules are short enough");
+
+            for scale in SCALES {
+                for life in LIVES {
+                    let painted = painted_by_rule(&theme, life, scale);
+                    let left = painted.iter().map(|at| at.0).min();
+                    let right = painted.iter().map(|at| at.0).max();
+                    let (Some(left), Some(right)) = (left, right) else {
+                        panic!("no rule at life {life}, scale {scale}");
+                    };
+
+                    // One physical pixel of rounding either way.
+                    let start = radius * scale;
+                    let end = (radius + flat * life) * scale;
+                    assert!(
+                        (left as f32 - start).abs() <= 1.0,
+                        "life {life}, scale {scale}: the rule starts at {left}, not {start}"
+                    );
+                    assert!(
+                        (right as f32 + 1.0 - end).abs() <= 1.0,
+                        "life {life}, scale {scale}: the rule ends at {right}, not {end}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_rounded_card_paints_nothing_once_its_life_rule_has_run_down() {
+        for theme in [Theme::classic(Mode::Light), Theme::classic(Mode::Dark)] {
+            for scale in SCALES {
+                let painted = painted_by_rule(&theme, 0.0, scale);
+                assert!(
+                    painted.is_empty(),
+                    "scale {scale}: {} pixels",
+                    painted.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_square_card_keeps_its_life_rule_and_track_across_the_full_width() {
+        for theme in [Theme::index(Mode::Light), Theme::index(Mode::Dark)] {
+            for scale in SCALES {
+                let width = draw_card(&theme, None, scale).width;
+                for life in [1.0, 0.5, 0.0] {
+                    let painted = painted_by_rule(&theme, life, scale);
+                    assert_eq!(painted.iter().map(|at| at.0).min(), Some(0));
+                    assert_eq!(painted.iter().map(|at| at.0).max(), Some(width - 1));
+                }
+            }
+        }
     }
 }
