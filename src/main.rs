@@ -41,6 +41,7 @@ mod config;
 mod dbus;
 mod history;
 mod modules;
+mod outputs;
 mod store;
 mod surface;
 
@@ -412,6 +413,11 @@ struct Daemon {
     /// arriving or leaving is noticed even though the surface's own Id does
     /// not change on its own. See [`Daemon::sync_toast_surface`].
     toast_geometry: Option<surface::Geometry>,
+    /// The compositor closed the toast surface, so none is mapped until the
+    /// next notification, the centre opening or a screen being removed.
+    /// Without this the stack's animation tick would ask again at once, and
+    /// with no screen left every new surface is closed too.
+    toast_surface_refused: bool,
     /// The centre surface, while one is mapped, and what it was spawned for.
     /// See [`Daemon::sync_centre_surface`].
     centre_surface: Option<CentreSurface>,
@@ -488,6 +494,7 @@ impl Daemon {
             windows: HashMap::new(),
             toast_surface: None,
             toast_geometry: None,
+            toast_surface_refused: false,
             centre_surface: None,
             centre_clamp: CentreClamp::Unknown,
             connection: None,
@@ -676,6 +683,10 @@ impl Daemon {
 
             // A surface is up: see `on_surface_sized`.
             Message::SurfaceSized(id, height) => self.on_surface_sized(id, height),
+
+            Message::SurfaceClosed(id) => self.on_surface_closed(id),
+
+            Message::OutputRemoved => self.on_output_removed(),
 
             Message::Toast(inner) => {
                 let now = Instant::now();
@@ -980,6 +991,9 @@ impl Daemon {
             self.store.pause_toast(hovered, now);
         }
 
+        // A new card is a new reason to ask for a toast surface.
+        self.toast_surface_refused = false;
+
         // Both surfaces. A push always lands in history — even one
         // suppressed by do-not-disturb, which touches the toast stack not at
         // all — so an open centre has just grown a row and needs to be
@@ -1039,7 +1053,8 @@ impl Daemon {
     }
 
     /// Independent workers, batched: the D-Bus bridge, the toast stack's
-    /// gated animation tick, and the `config.toml` watcher.
+    /// gated animation tick, the surfaces that close, the screens that are
+    /// removed, and the `config.toml` watcher.
     fn subscription(&self) -> Subscription<Message> {
         let config = self.config_file.subscription().map(Message::Config);
 
@@ -1063,6 +1078,8 @@ impl Daemon {
             self.centre.subscription().map(Message::Centre),
             midgard::live::subscription().map(Message::Appearance),
             surface_size,
+            iced::window::close_events().map(Message::SurfaceClosed),
+            Subscription::run(outputs::removals).map(|()| Message::OutputRemoved),
             config,
         ])
     }
@@ -1141,6 +1158,11 @@ impl Daemon {
             // An unmapped surface sends no `Unhovered`, so without this a
             // hovered card would stay paused for good.
             self.toasts.release_hover(&mut self.store, Instant::now());
+            // Closing the centre shows the stack again, whatever happened to
+            // the surface before.
+            self.toast_surface_refused = false;
+            None
+        } else if self.toast_surface_refused {
             None
         } else {
             match modules::toast::stack_height(&self.theme, self.store.toasts()) {
@@ -1173,6 +1195,65 @@ impl Daemon {
         let (id, spawn) = self.spawn_surface(SurfaceRole::Toasts, settings);
         self.toast_surface = Some(id);
         Task::batch([remove, spawn])
+    }
+
+    /// A surface is gone.
+    ///
+    /// # Telling the compositor's closes from our own (teaching note)
+    ///
+    /// `iced_layershell` sends `window::Event::Closed` for both: a removal we
+    /// asked for and a `closed` event from the compositor run the same code
+    /// in `layershellev`. But [`Self::sync_toast_surface`] and
+    /// [`Self::sync_centre_surface`] forget an id before they ask for its
+    /// removal, so an id that is still the live one was not closed by us.
+    /// Every other id is a surface we removed or already replaced.
+    ///
+    /// A surface on a screen that is removed sends no such event at all (see
+    /// [`outputs`]).
+    fn on_surface_closed(&mut self, id: window::Id) -> Task<Message> {
+        if self.centre_surface.is_some_and(|surface| surface.id == id) {
+            tracing::info!("ratatoskr: the compositor closed the notification centre");
+            self.windows.remove(&id);
+            self.centre_surface = None;
+            self.centre.set_open(false);
+            return Task::batch([self.sync_toast_surface(), self.sync_control_state()]);
+        }
+        if self.toast_surface == Some(id) {
+            tracing::info!("ratatoskr: the compositor closed the toast surface");
+            self.windows.remove(&id);
+            self.toast_surface = None;
+            self.toast_geometry = None;
+            self.toast_surface_refused = true;
+            // A surface that is gone sends no `Unhovered`.
+            self.toasts.release_hover(&mut self.store, Instant::now());
+        }
+        Task::none()
+    }
+
+    /// A screen was removed. Which surfaces were on it cannot be asked, so
+    /// the centre is closed and the toast surface is mapped afresh, on a
+    /// screen that is still there.
+    fn on_output_removed(&mut self) -> Task<Message> {
+        tracing::info!(
+            centre_open = self.centre.is_open(),
+            "ratatoskr: a screen was removed"
+        );
+        self.centre.set_open(false);
+        self.toast_surface_refused = false;
+        let remove = match self.toast_surface.take() {
+            Some(id) => {
+                self.toast_geometry = None;
+                self.toasts.release_hover(&mut self.store, Instant::now());
+                self.remove_surface(id)
+            }
+            None => Task::none(),
+        };
+        Task::batch([
+            remove,
+            self.sync_centre_surface(),
+            self.sync_toast_surface(),
+            self.sync_control_state(),
+        ])
     }
 
     /// The mode the centre surface *should* be in right now, given the model
@@ -1543,6 +1624,11 @@ enum Message {
     /// The compositor configured a surface: its id and its height in logical
     /// pixels. See [`Daemon::on_surface_sized`].
     SurfaceSized(window::Id, u32),
+    /// A surface is gone. `iced_layershell` sends this for our own removals
+    /// too. See [`Daemon::on_surface_closed`].
+    SurfaceClosed(window::Id),
+    /// A screen was removed (see [`outputs`]).
+    OutputRemoved,
     /// The history thread has read what earlier runs saved. Empty if there is
     /// no usable database.
     HistoryLoaded(store::SavedRows),
@@ -3197,6 +3283,166 @@ mod tests {
 
         let _ = daemon.update(Message::CloseCentre);
         assert_toast_surface_restored(&mut daemon);
+    }
+
+    // ------------------------------------------------------------------
+    // Surfaces the compositor closes
+    // ------------------------------------------------------------------
+
+    fn centre_id(daemon: &Daemon) -> window::Id {
+        daemon.centre_surface.expect("the centre is mapped").id
+    }
+
+    fn assert_centre_closed(daemon: &Daemon) {
+        assert!(!daemon.centre.is_open());
+        assert!(!daemon.control_state_snapshot().centre_open);
+        assert!(daemon.centre_surface.is_none());
+        assert!(
+            !daemon
+                .windows
+                .values()
+                .any(|role| *role == SurfaceRole::Centre)
+        );
+    }
+
+    #[test]
+    fn a_centre_closed_by_the_compositor_counts_as_closed() {
+        for clamp in [CentreClamp::Unknown, CentreClamp::Measured(4000)] {
+            let mut daemon = daemon_with_urgent_toast();
+            daemon.centre_clamp = clamp;
+            let _ = daemon.update(Message::OpenCentre);
+
+            let _ = daemon.update(Message::SurfaceClosed(centre_id(&daemon)));
+
+            assert_centre_closed(&daemon);
+            assert_toast_surface_restored(&mut daemon);
+        }
+    }
+
+    #[test]
+    fn a_later_toast_is_shown_after_the_compositor_closed_the_centre() {
+        let mut daemon = boot_daemon();
+        daemon.centre_clamp = CentreClamp::Measured(4000);
+        let _ = daemon.update(Message::OpenCentre);
+        let _ = daemon.update(Message::SurfaceClosed(centre_id(&daemon)));
+
+        let _ = daemon.update(Message::Notify(urgent_request(1, "power")));
+
+        assert_toast_surface_restored(&mut daemon);
+    }
+
+    #[test]
+    fn a_closed_toast_surface_waits_for_a_later_toast() {
+        let mut daemon = daemon_with_urgent_toast();
+        let _ = daemon.update(Message::Toast(modules::toast::Message::Hovered(1)));
+        let closed = daemon.toast_surface.expect("mapped");
+
+        let _ = daemon.update(Message::SurfaceClosed(closed));
+        // The stack's animation tick must not bring it straight back: with no
+        // screen, the compositor would close each new one too.
+        let _ = daemon.update(Message::Toast(modules::toast::Message::Tick));
+
+        assert_no_toast_surface(&daemon);
+        assert_eq!(daemon.toasts.hovered(), None);
+
+        let _ = daemon.update(Message::Notify(urgent_request(2, "power")));
+        assert_ne!(daemon.toast_surface, Some(closed));
+        assert_toast_surface_restored(&mut daemon);
+    }
+
+    #[test]
+    fn opening_and_closing_the_centre_brings_a_closed_toast_surface_back() {
+        let mut daemon = daemon_with_urgent_toast();
+        let closed = daemon.toast_surface.expect("mapped");
+        let _ = daemon.update(Message::SurfaceClosed(closed));
+
+        let _ = daemon.update(Message::OpenCentre);
+        let _ = daemon.update(Message::CloseCentre);
+
+        assert_toast_surface_restored(&mut daemon);
+    }
+
+    #[test]
+    fn a_close_event_for_a_toast_surface_we_replaced_changes_nothing() {
+        let mut daemon = daemon_with_urgent_toast();
+        let replaced = daemon.toast_surface.expect("mapped");
+        let _ = daemon.on_theme_changed(Arc::new(larger_text_theme()));
+        let live = daemon.toast_surface.expect("respawned taller");
+        assert_ne!(live, replaced);
+
+        let _ = daemon.update(Message::SurfaceClosed(replaced));
+
+        assert_eq!(daemon.toast_surface, Some(live));
+        assert_toast_surface_restored(&mut daemon);
+    }
+
+    #[test]
+    fn a_close_event_for_a_centre_surface_we_replaced_changes_nothing() {
+        let mut daemon = daemon_with_urgent_toast();
+        daemon.centre_clamp = CentreClamp::Unknown;
+        let _ = daemon.update(Message::OpenCentre);
+        let measuring = centre_id(&daemon);
+        let _ = daemon.update(Message::SurfaceSized(measuring, 900));
+        let live = centre_id(&daemon);
+
+        let _ = daemon.update(Message::SurfaceClosed(measuring));
+
+        assert!(daemon.centre.is_open());
+        assert_eq!(centre_id(&daemon), live);
+        assert_no_toast_surface(&daemon);
+    }
+
+    #[test]
+    fn a_close_event_after_we_closed_the_centre_changes_nothing() {
+        let mut daemon = daemon_with_urgent_toast();
+        let _ = daemon.update(Message::OpenCentre);
+        let removed = centre_id(&daemon);
+        let _ = daemon.update(Message::CloseCentre);
+        let toast = daemon.toast_surface;
+
+        let _ = daemon.update(Message::SurfaceClosed(removed));
+
+        assert_eq!(daemon.toast_surface, toast);
+        assert_toast_surface_restored(&mut daemon);
+    }
+
+    // ------------------------------------------------------------------
+    // A screen is removed
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn removing_a_screen_closes_the_centre_and_shows_the_toast_again() {
+        let mut daemon = daemon_with_urgent_toast();
+        let _ = daemon.update(Message::OpenCentre);
+        let lost = centre_id(&daemon);
+
+        let _ = daemon.update(Message::OutputRemoved);
+        // In case it is reported as well, after all.
+        let _ = daemon.update(Message::SurfaceClosed(lost));
+
+        assert_centre_closed(&daemon);
+        assert_toast_surface_restored(&mut daemon);
+    }
+
+    #[test]
+    fn removing_a_screen_respawns_the_toast_surface() {
+        let mut daemon = daemon_with_urgent_toast();
+        let old = daemon.toast_surface.expect("mapped");
+
+        let _ = daemon.update(Message::OutputRemoved);
+
+        assert_ne!(daemon.toast_surface, Some(old));
+        assert!(!daemon.windows.contains_key(&old));
+        assert_toast_surface_restored(&mut daemon);
+    }
+
+    #[test]
+    fn removing_a_screen_with_nothing_shown_maps_nothing() {
+        let mut daemon = boot_daemon();
+
+        let _ = daemon.update(Message::OutputRemoved);
+
+        assert!(daemon.windows.is_empty());
     }
 
     #[test]

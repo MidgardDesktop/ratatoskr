@@ -249,8 +249,8 @@ session. Surfaces do draw on one (confirmed by Jordan, 2026-12-25).
   saola-capture's `src/main.rs`). One tokio runtime shared by iced and
   zbus (`zbus` with `default-features = false, features = ["tokio"]`) —
   never two runtimes. The one exception is the thread `midgard-config`
-  watches the config file on (see Conventions). The history thread below is a
-  plain thread without a runtime.
+  watches the config file on (see Conventions). The history thread below and
+  the screen watcher (`src/outputs.rs`) are plain threads without a runtime.
 - **Two surface roles**, both `Layer::Overlay`, exclusive zone 0, anchored
   Top|Right:
   - `Toasts`: exists only while the stack is non-empty and the centre is
@@ -262,7 +262,7 @@ session. Surfaces do draw on one (confirmed by Jordan, 2026-12-25).
     centre must call `sync_toast_surface`. Unmapping sends no hover-leave, so
     that function also releases a hovered card.
   - `Centre`: exists only while open, `KeyboardInteractivity::OnDemand`,
-    closes on Escape and focus loss, height hugs content via a pure
+    closes on Escape, focus loss and when the compositor closes it, height hugs content via a pure
     `centre_height(theme, &model)` clamped to `output_height − 98`.
     The history list is in a `scrollable` only when the content is taller than
     that clamp. Never decide it from laid-out sizes: at a fractional output
@@ -277,6 +277,14 @@ session. Surfaces do draw on one (confirmed by Jordan, 2026-12-25).
     Never invent a fallback screen height; `CentreClamp::Unavailable` (an
     unclamped, possibly overhanging centre) is the documented answer when a
     compositor will not stretch.
+  - **A surface can be closed under us.** `window::Event::Closed` comes for
+    our own removals too, so only the live id counts
+    (`Daemon::on_surface_closed`). A closed toast surface is not asked for
+    again until the next notification, a centre open or a screen removal.
+    `iced_layershell` 0.19 sends nothing for surfaces on a removed screen, so
+    `src/outputs.rs` listens to the Wayland registry itself, on a plain thread
+    without a runtime; each removal closes the centre and respawns the toast
+    surface.
   - **A surface is bigger than what it draws**, by the reach of the theme's
     shadow (`src/surface.rs`: `elevation.overlay` for toasts,
     `elevation.popover` for the centre). The margins shrink by the same

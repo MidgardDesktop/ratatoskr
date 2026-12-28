@@ -2881,6 +2881,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "wayland-client",
  "zbus",
 ]
 
