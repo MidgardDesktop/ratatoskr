@@ -1779,7 +1779,7 @@ fn dbus_worker_stream() -> impl Stream<Item = Message> {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
 
     use iced::futures::executor::block_on;
@@ -2625,11 +2625,21 @@ mod tests {
             }
         }
 
+        // While only one subscriber is alive, `tracing` asks the thread that
+        // first reaches a log call whether anyone wants it, and caches the
+        // answer. A test thread with no capture says no, and a capture on
+        // another thread then misses the line. A second subscriber that lives
+        // as long as the tests makes it ask every subscriber instead.
+        static SECOND: OnceLock<tracing::Dispatch> = OnceLock::new();
+        SECOND.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+
         let log = Log::default();
         let writer = log.clone();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(level)
             .with_ansi(false)
+            // The digits of a time could match what a test says is not logged.
+            .without_time()
             .with_writer(move || writer.clone())
             .finish();
         tracing::subscriber::with_default(subscriber, run);
@@ -2641,8 +2651,8 @@ mod tests {
     fn showing_a_notification_logs_neither_title_nor_body() {
         let mut daemon = boot_daemon();
         let request = NotifyRequest {
-            summary: "the-title-is-4711".to_string(),
-            body: "the-body-is-4712".to_string(),
+            summary: "QUOKKA-TITLE".to_string(),
+            body: "QUOKKA-BODY".to_string(),
             ..notify_request(1, "mail")
         };
 
@@ -2652,7 +2662,7 @@ mod tests {
         });
 
         assert!(log.contains("notification stored"), "the premise: {log}");
-        assert!(!log.contains("4711") && !log.contains("4712"), "{log}");
+        assert!(!log.contains("QUOKKA"), "{log}");
     }
 
     #[test]

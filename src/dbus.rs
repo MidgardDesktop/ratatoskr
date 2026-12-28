@@ -938,8 +938,8 @@ mod tests {
                 "mail".to_string(),
                 0,
                 String::new(),
-                "the-title-is-4711".to_string(),
-                "the-body-is-4712".to_string(),
+                "QUOKKA-TITLE".to_string(),
+                "QUOKKA-BODY".to_string(),
                 Vec::new(),
                 hints,
                 -1,
@@ -950,7 +950,7 @@ mod tests {
         for kept in ["Notify", "id=1", "replaces_id=0", "mail", "hint_count=1"] {
             assert!(log.contains(kept), "{kept} is missing: {log}");
         }
-        assert!(!log.contains("4711") && !log.contains("4712"), "{log}");
+        assert!(!log.contains("QUOKKA"), "{log}");
     }
 
     #[test]
