@@ -266,7 +266,7 @@ pub fn stack_height(theme: &Theme, toasts: &[ToastEntry]) -> u32 {
 // The module: state, messages, update, view, subscription.
 // ---------------------------------------------------------------------
 
-/// How often the stack redraws while at least one card is on screen:
+/// How often the stack redraws while it holds at least one card:
 /// `BEHAVIOUR.frame`, the shared redraw cadence of every animated Midgard
 /// surface.
 ///
@@ -275,7 +275,9 @@ pub fn stack_height(theme: &Theme, toasts: &[ToastEntry]) -> u32 {
 /// an event, so a card that is sliding, fading or draining its life rule has
 /// to be repainted on a timer. The gate is what keeps it an animation rather
 /// than a poll — [`Toasts::subscription`] returns `Subscription::none()`
-/// whenever the stack is empty, which is almost all of a desktop's day.
+/// whenever the stack is empty, which is almost all of a desktop's day. It
+/// goes on while an open centre hides the cards, because this tick is also
+/// what expires them.
 pub const REDRAW_INTERVAL: Duration = Duration::from_millis(BEHAVIOUR.frame as u64);
 
 /// The toast stack's own message type, nested into `main.rs`'s outer
@@ -365,6 +367,14 @@ impl Toasts {
     /// that card itself; this is how it knows to.
     pub fn hovered(&self) -> Option<u32> {
         self.hovered
+    }
+
+    /// Forgets the hovered card and restarts its clock. For when the surface
+    /// goes away under the pointer.
+    pub fn release_hover(&mut self, store: &mut Store, now: Instant) {
+        if let Some(id) = self.hovered.take() {
+            store.resume_toast(id, now);
+        }
     }
 
     /// Folds one message into the store and reports what the daemon still
@@ -487,7 +497,7 @@ impl Toasts {
         stack.into()
     }
 
-    /// Ticks only while a card is on screen — see [`REDRAW_INTERVAL`] for
+    /// Ticks only while the stack holds a card — see [`REDRAW_INTERVAL`] for
     /// why this subscription exists at all and why the gate is the whole
     /// point of it.
     pub fn subscription(&self, store: &Store) -> Subscription<Message> {

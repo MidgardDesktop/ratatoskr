@@ -135,6 +135,14 @@ set once at start-up. A theme that cannot be loaded leaves the running theme
 in place and writes one warning to the log. Without a `theme.toml`, the theme
 is Index.
 
+## Toasts and the notification centre
+
+Toasts are hidden while the notification centre is open, because both use the
+same corner of the screen. The centre lists the notifications in the
+meantime. A toast's countdown keeps running while it is hidden. When the
+centre closes, the toasts that are left are shown again. An urgent toast
+stays until you dismiss it, unless newer toasts take its place in the stack.
+
 ## Configuring
 
 The settings are the `[notifications]` table of

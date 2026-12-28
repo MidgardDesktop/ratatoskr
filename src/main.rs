@@ -215,7 +215,7 @@ enum SurfaceRole {
     /// The toast stack (`modules::toast`). Mapped by
     /// [`Daemon::sync_toast_surface`] on the first card, resized by
     /// unmap-then-respawn whenever the stack's declared height changes, and
-    /// unmapped once the last card leaves.
+    /// unmapped once the last card leaves or while the centre is open.
     Toasts,
     /// The notification centre (`modules::centre`). Mapped by
     /// [`Daemon::sync_centre_surface`] while [`modules::centre::Centre`] says
@@ -608,17 +608,29 @@ impl Daemon {
 
             Message::ToggleCentre => {
                 self.centre.toggle();
-                Task::batch([self.sync_centre_surface(), self.sync_control_state()])
+                Task::batch([
+                    self.sync_toast_surface(),
+                    self.sync_centre_surface(),
+                    self.sync_control_state(),
+                ])
             }
 
             Message::OpenCentre => {
                 self.centre.set_open(true);
-                Task::batch([self.sync_centre_surface(), self.sync_control_state()])
+                Task::batch([
+                    self.sync_toast_surface(),
+                    self.sync_centre_surface(),
+                    self.sync_control_state(),
+                ])
             }
 
             Message::CloseCentre => {
                 self.centre.set_open(false);
-                Task::batch([self.sync_centre_surface(), self.sync_control_state()])
+                Task::batch([
+                    self.sync_toast_surface(),
+                    self.sync_centre_surface(),
+                    self.sync_control_state(),
+                ])
             }
 
             Message::Centre(inner) => {
@@ -1116,10 +1128,25 @@ impl Daemon {
     ///
     /// Keyed on *height* rather than card count because Stage 6's action
     /// pills make two stacks of the same length different heights.
+    ///
+    /// # Nothing is shown while the centre is open
+    ///
+    /// Both surfaces sit in the same corner of the same layer, so a toast
+    /// would show around the centre's rounded corners. The surface is
+    /// unmapped and the stack is left alone: no card is dismissed, the clocks
+    /// keep running, and what is still there when the centre closes is shown
+    /// again. Every path that opens or closes the centre has to call this.
     fn sync_toast_surface(&mut self) -> Task<Message> {
-        let needed = match modules::toast::stack_height(&self.theme, self.store.toasts()) {
-            0 => None,
-            height => Some(surface::toast(&self.theme, height)),
+        let needed = if self.centre.is_open() {
+            // An unmapped surface sends no `Unhovered`, so without this a
+            // hovered card would stay paused for good.
+            self.toasts.release_hover(&mut self.store, Instant::now());
+            None
+        } else {
+            match modules::toast::stack_height(&self.theme, self.store.toasts()) {
+                0 => None,
+                height => Some(surface::toast(&self.theme, height)),
+            }
         };
         tracing::debug!(
             cards = self.store.toasts().len(),
@@ -2402,12 +2429,13 @@ mod tests {
                 theme.id
             );
             assert_eq!(
-                daemon.toast_geometry,
-                Some(surface::toast(&theme, card.round() as u32))
-            );
-            assert_eq!(
                 centre_mode(&daemon),
                 CentreMode::Hug(surface::centre(&theme, centre.round() as u32, Some(4000)))
+            );
+            let _ = daemon.update(Message::CloseCentre);
+            assert_eq!(
+                daemon.toast_geometry,
+                Some(surface::toast(&theme, card.round() as u32))
             );
         }
     }
@@ -2451,18 +2479,27 @@ mod tests {
     fn an_equal_theme_causes_no_work() {
         let mut daemon = open_centre_daemon();
         let _ = daemon.on_notify(notify_request(1, "slack"));
+        let mut toasting = toast_daemon();
         let theme = Arc::clone(&daemon.theme);
-        let toast = daemon.toast_surface;
+        let toast = toasting.toast_surface.expect("mapped");
         let centre = daemon.centre_surface.map(|surface| surface.id);
         // Stands in for anything a rebuild would overwrite.
         daemon.limits.toast_envelope_ms = 1;
 
         let _ = daemon.on_theme_changed(Arc::new(Theme::clone(&theme)));
+        let _ = toasting.on_theme_changed(Arc::new(Theme::clone(&theme)));
 
         assert!(Arc::ptr_eq(&daemon.theme, &theme));
         assert_eq!(daemon.limits.toast_envelope_ms, 1);
-        assert_eq!(daemon.toast_surface, toast);
+        assert_eq!(toasting.toast_surface, Some(toast));
         assert_eq!(daemon.centre_surface.map(|surface| surface.id), centre);
+    }
+
+    /// A daemon with the centre closed and one toast on screen.
+    fn toast_daemon() -> Daemon {
+        let mut daemon = boot_daemon();
+        let _ = daemon.on_notify(notify_request(1, "slack"));
+        daemon
     }
 
     fn toast_height(daemon: &Daemon) -> u32 {
@@ -2486,29 +2523,33 @@ mod tests {
     fn a_new_shadow_respawns_both_surfaces_with_room_for_it() {
         let mut daemon = open_centre_daemon();
         let _ = daemon.on_notify(notify_request(1, "slack"));
-        let toast = daemon.toast_surface.expect("mapped");
+        let mut toasting = toast_daemon();
+        let toast = toasting.toast_surface.expect("mapped");
         let centre = daemon.centre_surface.expect("mapped").id;
-        let heights = toast_height(&daemon);
+        let heights = toast_height(&toasting);
 
         let _ = daemon.on_theme_changed(Arc::new(longer_shadow_theme()));
+        let _ = toasting.on_theme_changed(Arc::new(longer_shadow_theme()));
 
-        assert_ne!(daemon.toast_surface.expect("mapped"), toast);
+        assert_ne!(toasting.toast_surface.expect("mapped"), toast);
         assert_ne!(daemon.centre_surface.expect("mapped").id, centre);
-        assert_eq!(toast_height(&daemon), heights, "the cards did not change");
+        assert_eq!(toast_height(&toasting), heights, "the cards did not change");
     }
 
     #[test]
     fn larger_text_changes_the_declared_toast_and_centre_heights() {
         let mut daemon = open_centre_daemon();
         let _ = daemon.on_notify(notify_request(1, "slack"));
-        let toast_before = toast_height(&daemon);
+        let mut toasting = toast_daemon();
+        let toast_before = toast_height(&toasting);
         let CentreMode::Hug(centre_before) = centre_mode(&daemon) else {
             panic!("a measured clamp means the centre hugs");
         };
 
         let _ = daemon.on_theme_changed(Arc::new(larger_text_theme()));
+        let _ = toasting.on_theme_changed(Arc::new(larger_text_theme()));
 
-        assert!(toast_height(&daemon) > toast_before);
+        assert!(toast_height(&toasting) > toast_before);
         let CentreMode::Hug(centre_after) = centre_mode(&daemon) else {
             panic!("the centre stays in hug mode");
         };
@@ -2954,6 +2995,208 @@ mod tests {
         // distinguishes "history length" from "toast stack length".
         assert_eq!(daemon.store.toasts().len(), 1);
         assert_eq!(daemon.control_state_snapshot().notification_count, 2);
+    }
+
+    // ------------------------------------------------------------------
+    // Toasts while the centre is open
+    // ------------------------------------------------------------------
+
+    fn urgent_request(id: u32, app_name: &str) -> NotifyRequest {
+        NotifyRequest {
+            urgency: store::Urgency::Critical,
+            ..notify_request(id, app_name)
+        }
+    }
+
+    /// A daemon with a measured clamp, the centre closed and one urgent
+    /// toast on screen.
+    fn daemon_with_urgent_toast() -> Daemon {
+        let mut daemon = boot_daemon();
+        daemon.centre_clamp = CentreClamp::Measured(4000);
+        let _ = daemon.update(Message::Notify(urgent_request(1, "power")));
+        assert!(daemon.toast_surface.is_some());
+        daemon
+    }
+
+    fn assert_no_toast_surface(daemon: &Daemon) {
+        assert_eq!(daemon.toast_surface, None);
+        assert_eq!(daemon.toast_geometry, None);
+        assert!(
+            !daemon
+                .windows
+                .values()
+                .any(|role| *role == SurfaceRole::Toasts)
+        );
+    }
+
+    fn toast_ids(daemon: &Daemon) -> Vec<u32> {
+        daemon
+            .store
+            .toasts()
+            .iter()
+            .map(|toast| toast.notification.id)
+            .collect()
+    }
+
+    /// The toast surface is back, and a second sync keeps the same one.
+    fn assert_toast_surface_restored(daemon: &mut Daemon) {
+        let restored = daemon.toast_surface.expect("the toast is back");
+        let _ = daemon.sync_toast_surface();
+        assert_eq!(daemon.toast_surface, Some(restored));
+        let mapped = daemon
+            .windows
+            .values()
+            .filter(|role| **role == SurfaceRole::Toasts)
+            .count();
+        assert_eq!(mapped, 1);
+    }
+
+    #[test]
+    fn opening_the_centre_unmaps_the_toast_and_dismisses_nothing() {
+        for open in [Message::ToggleCentre, Message::OpenCentre] {
+            let mut daemon = daemon_with_urgent_toast();
+
+            let _ = daemon.update(open);
+
+            assert_no_toast_surface(&daemon);
+            assert_eq!(toast_ids(&daemon), vec![1]);
+            assert_eq!(daemon.store.history().len(), 1);
+        }
+    }
+
+    #[test]
+    fn every_way_to_close_the_centre_brings_the_toast_back_once() {
+        type Close = fn(&Daemon) -> Message;
+        let closes: [Close; 4] = [
+            |_| Message::ToggleCentre,
+            |_| Message::CloseCentre,
+            |_| Message::Centre(modules::centre::Message::EscapePressed),
+            |daemon| {
+                let id = daemon.centre_surface.expect("mapped").id;
+                Message::Centre(modules::centre::Message::FocusLost(id))
+            },
+        ];
+        for close in closes {
+            let mut daemon = daemon_with_urgent_toast();
+            let _ = daemon.update(Message::OpenCentre);
+
+            let message = close(&daemon);
+            let _ = daemon.update(message);
+
+            assert!(!daemon.centre.is_open());
+            assert_toast_surface_restored(&mut daemon);
+        }
+    }
+
+    #[test]
+    fn the_toast_stays_away_while_the_centre_is_measured() {
+        let mut daemon = daemon_with_urgent_toast();
+        daemon.centre_clamp = CentreClamp::Unknown;
+
+        let _ = daemon.update(Message::OpenCentre);
+        assert_eq!(centre_mode(&daemon), CentreMode::Measure);
+        assert_no_toast_surface(&daemon);
+
+        let measuring = daemon.centre_surface.expect("mapped").id;
+        let _ = daemon.update(Message::SurfaceSized(measuring, 900));
+        assert!(matches!(centre_mode(&daemon), CentreMode::Hug(_)));
+        assert_no_toast_surface(&daemon);
+    }
+
+    #[test]
+    fn a_toast_arriving_under_an_open_centre_waits_for_it_to_close() {
+        let mut daemon = boot_daemon();
+        daemon.centre_clamp = CentreClamp::Measured(4000);
+        let _ = daemon.update(Message::OpenCentre);
+
+        let _ = daemon.update(Message::Notify(urgent_request(1, "power")));
+        assert_no_toast_surface(&daemon);
+        assert_eq!(daemon.store.history().len(), 1);
+
+        let _ = daemon.update(Message::CloseCentre);
+        assert_toast_surface_restored(&mut daemon);
+    }
+
+    #[test]
+    fn a_countdown_keeps_running_under_an_open_centre() {
+        let mut daemon = daemon_with_urgent_toast();
+        let _ = daemon.update(Message::Notify(notify_request(2, "slack")));
+        let _ = daemon.update(Message::OpenCentre);
+
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(daemon.store.expire_toasts(later, &daemon.limits), vec![2]);
+
+        let _ = daemon.update(Message::CloseCentre);
+        assert_eq!(toast_ids(&daemon), vec![1], "only the urgent one is left");
+        assert_toast_surface_restored(&mut daemon);
+    }
+
+    /// The surface goes away under the pointer, so no `Unhovered` follows.
+    #[test]
+    fn opening_the_centre_releases_a_hovered_toast() {
+        let mut daemon = boot_daemon();
+        daemon.centre_clamp = CentreClamp::Measured(4000);
+        let _ = daemon.update(Message::Notify(notify_request(1, "slack")));
+        let _ = daemon.update(Message::Toast(modules::toast::Message::Hovered(1)));
+
+        let _ = daemon.update(Message::OpenCentre);
+        // A hover still in the queue when the surface was removed.
+        let _ = daemon.update(Message::Toast(modules::toast::Message::Hovered(1)));
+
+        assert_eq!(daemon.toasts.hovered(), None);
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(daemon.store.expire_toasts(later, &daemon.limits), vec![1]);
+    }
+
+    #[test]
+    fn do_not_disturb_and_recording_leave_the_hidden_stack_as_it_was() {
+        let mut daemon = daemon_with_urgent_toast();
+        let _ = daemon.update(Message::OpenCentre);
+
+        let _ = daemon.update(Message::Centre(modules::centre::Message::SetDnd(true)));
+        let _ = daemon.update(Message::Notify(notify_request(2, "slack")));
+        let _ = daemon.update(Message::CaptureBridge(
+            modules::capture_bridge::Message::RecordingStarted {
+                kind: "screen".to_string(),
+            },
+        ));
+        let _ = daemon.update(Message::Notify(urgent_request(3, "mail")));
+        assert_no_toast_surface(&daemon);
+
+        let _ = daemon.update(Message::CloseCentre);
+        assert_eq!(toast_ids(&daemon), vec![1]);
+        assert_toast_surface_restored(&mut daemon);
+    }
+
+    #[test]
+    fn a_toast_removed_under_an_open_centre_does_not_come_back() {
+        let removals = [
+            Message::Dismiss(1),
+            Message::DismissAll,
+            Message::CloseNotification(1),
+            Message::Centre(modules::centre::Message::ClearAll),
+        ];
+        for removal in removals {
+            let mut daemon = daemon_with_urgent_toast();
+            let _ = daemon.update(Message::OpenCentre);
+
+            let _ = daemon.update(removal);
+            let _ = daemon.update(Message::CloseCentre);
+
+            assert_no_toast_surface(&daemon);
+        }
+    }
+
+    #[test]
+    fn a_theme_change_under_an_open_centre_keeps_the_toast_away() {
+        let mut daemon = daemon_with_urgent_toast();
+        let _ = daemon.update(Message::OpenCentre);
+
+        let _ = daemon.on_theme_changed(Arc::new(larger_text_theme()));
+        assert_no_toast_surface(&daemon);
+
+        let _ = daemon.update(Message::CloseCentre);
+        assert_toast_surface_restored(&mut daemon);
     }
 
     #[test]
