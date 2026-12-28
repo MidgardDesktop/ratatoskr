@@ -38,7 +38,9 @@
 //! Notifications can hold private text, so a delete has to be real.
 //! `secure_delete` makes SQLite overwrite what it deletes in the database
 //! file. The write-ahead log (`state.db-wal`) still has the old pages then, so
-//! it is emptied after each removal and once at the start.
+//! it is emptied after each removal and once at the start. It is also emptied
+//! after a failed save, which can leave part of an entry there: that entry may
+//! be dismissed before it is ever saved, and then no delete follows.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::iter;
@@ -197,10 +199,12 @@ struct Log {
     waiting: Waiting,
     /// Whether the write-ahead log may hold deleted text.
     wal_needs_emptying: bool,
-    /// Whether a failed save, and a failed delete, was logged since the last
-    /// one that worked. A full disk would otherwise fill the journal too.
+    /// Whether a failed save, a failed delete, and a write-ahead log that
+    /// could not be emptied, was logged since the last one that worked. A full
+    /// disk would otherwise fill the journal too.
     warned_save: bool,
     warned_delete: bool,
+    warned_wal: bool,
 }
 
 impl Log {
@@ -236,6 +240,7 @@ impl Log {
                     wal_needs_emptying: true,
                     warned_save: false,
                     warned_delete: false,
+                    warned_wal: false,
                 };
                 Some((log, rows))
             }
@@ -347,6 +352,8 @@ impl Log {
                 self.warned_save = false;
             }
             Err(error) => {
+                // What was written before the failure may be in the log.
+                self.wal_needs_emptying = true;
                 if !self.warned_save {
                     self.warned_save = true;
                     tracing::warn!(
@@ -404,17 +411,21 @@ impl Log {
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
                 row.get::<_, bool>(0)
             });
-        match blocked {
-            Ok(blocked) => self.wal_needs_emptying = blocked,
-            Err(error) => {
-                if !self.warned_delete {
-                    self.warned_delete = true;
-                    tracing::warn!(
-                        "ratatoskr: could not empty the write-ahead log of the saved history — \
-                         deleted text may still be in it, trying again until it works: {error}"
-                    );
-                }
+        let reason = match blocked {
+            Ok(false) => {
+                self.wal_needs_emptying = false;
+                self.warned_wal = false;
+                return;
             }
+            Ok(true) => "another program is using the database".to_string(),
+            Err(error) => error.to_string(),
+        };
+        if !self.warned_wal {
+            self.warned_wal = true;
+            tracing::warn!(
+                "ratatoskr: could not empty the write-ahead log of the saved history — \
+                 deleted text may still be in it, trying again until it works: {reason}"
+            );
         }
     }
 }
@@ -824,6 +835,78 @@ mod tests {
         sql(&other, "BEGIN IMMEDIATE");
         let warning = follow(Change::Clear);
         assert!(warning.contains("could not delete"), "{warning}");
+    }
+
+    /// A save that fails part of the way can leave the text in the write-ahead
+    /// log, and a dismiss then has no row to delete.
+    #[test]
+    fn text_of_a_failed_save_does_not_stay_in_the_write_ahead_log() {
+        const SECRET: &str = "the-code-is-4711";
+        let folder = Folder::new();
+        let (mut log, other) = open_two(&folder);
+        log.follow([]);
+        // Room for part of the entry only, and no page cache to hold that part.
+        sql(&log.database, "PRAGMA cache_size = 1");
+        log.database
+            .query_row("PRAGMA max_page_count = 20", [], |_| Ok(()))
+            .expect("a limit");
+        let long = SavedNotification {
+            body: SECRET.repeat(10_000),
+            ..saved(SECRET)
+        };
+
+        // An open read, so that the first try to empty the log fails too. It
+        // only holds the log back if the log has a committed page by then.
+        log.note(save(New(1), "another"));
+        log.save_waiting();
+        sql(&other, "BEGIN; SELECT count(*) FROM notification");
+        log.follow([Change::Save(New(2), long)]);
+        assert!(folder.holds(SECRET), "the premise of this test");
+        sql(&other, "COMMIT");
+
+        log.follow([Change::Remove(vec![New(2)])]);
+        assert!(!folder.holds(SECRET));
+        assert!(!log.is_behind());
+    }
+
+    #[test]
+    fn a_failed_delete_is_logged_after_a_write_ahead_log_error() {
+        let folder = Folder::new();
+        folder.run(vec![save(New(1), "private")]);
+        let (mut log, other) = open_two(&folder);
+
+        // The log cannot be emptied inside the connection's own transaction.
+        sql(&log.database, "BEGIN IMMEDIATE");
+        let warning = crate::tests::warnings_logged_by(|| log.empty_wal_if_needed());
+        assert!(warning.contains("could not empty"), "{warning}");
+        sql(&log.database, "COMMIT");
+        log.follow([]);
+        assert!(!log.is_behind(), "the error has cleared up");
+
+        sql(&other, "BEGIN IMMEDIATE");
+        let warning = crate::tests::warnings_logged_by(|| log.follow([Change::Clear]));
+        assert!(warning.contains("could not delete"), "{warning}");
+    }
+
+    #[test]
+    fn a_blocked_write_ahead_log_is_logged_once_each_time() {
+        let folder = Folder::new();
+        let (mut log, other) = open_two(&folder);
+        log.follow([save(New(1), "one")]);
+        let mut follow = |change| crate::tests::warnings_logged_by(|| log.follow([change]));
+        let read = "BEGIN; SELECT count(*) FROM notification";
+
+        sql(&other, read);
+        let warning = follow(Change::Clear);
+        assert_eq!(warning.matches("could not empty").count(), 1, "{warning}");
+        assert_eq!(follow(save(New(2), "two")), "");
+        assert_eq!(follow(save(New(3), "three")), "");
+        sql(&other, "COMMIT");
+        assert_eq!(follow(save(New(4), "four")), "");
+
+        sql(&other, read);
+        let warning = follow(Change::Clear);
+        assert_eq!(warning.matches("could not empty").count(), 1, "{warning}");
     }
 
     /// An open read keeps the write-ahead log from being emptied.

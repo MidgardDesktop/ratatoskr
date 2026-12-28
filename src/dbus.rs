@@ -189,9 +189,10 @@ fn capabilities() -> Vec<&'static str> {
 /// Every variant carries exactly the arguments its served method received
 /// — nothing is interpreted here (Stage 4's `store.rs` owns hint parsing,
 /// urgency, image decode, and markup stripping; this stage only logs and
-/// forwards). `#[derive(Debug)]` is what lets `main.rs`'s drain loop log
-/// each event with `tracing::info!(?event, ..)` without every future stage
-/// having to write its own `Display`.
+/// forwards).
+///
+/// Never log a whole event: its `Debug` output has the title and body of a
+/// notification, which clearing history must be able to remove.
 ///
 /// Stages 3 and 4 carried a `#[allow(dead_code)]` here, because every field
 /// was *constructed* by a served method and never *read* (the Stage 3 drain
@@ -292,11 +293,12 @@ impl NotificationsService {
             self.next_id.allocate()
         };
 
+        // Never the title or the body: the journal keeps this line after the
+        // notification is cleared from history.
         tracing::info!(
             id,
             replaces_id,
             app_name = %app_name,
-            summary = %summary,
             hint_count = hints.len(),
             "org.freedesktop.Notifications: Notify"
         );
@@ -921,6 +923,35 @@ pub async fn emit_action_invoked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_notify_call_logs_neither_title_nor_body() {
+        let (events, mut inbox) = mpsc::channel(1);
+        let service = NotificationsService {
+            next_id: IdAllocator::new(),
+            events,
+        };
+        let hints = HashMap::from([("urgency".to_string(), owned(Value::U8(1)))]);
+
+        let log = crate::tests::logged_by(tracing::Level::TRACE, || {
+            iced::futures::executor::block_on(service.notify(
+                "mail".to_string(),
+                0,
+                String::new(),
+                "QUOKKA-TITLE".to_string(),
+                "QUOKKA-BODY".to_string(),
+                Vec::new(),
+                hints,
+                -1,
+            ));
+        });
+
+        assert!(inbox.try_recv().is_ok(), "the call was forwarded");
+        for kept in ["Notify", "id=1", "replaces_id=0", "mail", "hint_count=1"] {
+            assert!(log.contains(kept), "{kept} is missing: {log}");
+        }
+        assert!(!log.contains("QUOKKA"), "{log}");
+    }
 
     #[test]
     fn allocate_starts_at_one_and_increments() {

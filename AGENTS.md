@@ -299,7 +299,8 @@ session. Surfaces do draw on one (confirmed by Jordan, 2026-12-25).
     so a restored entry has none (`HistoryEntry::bus_id`): no bus id matches
     it, and removing it emits no `NotificationClosed`.
   - Transient notifications are never written. Deleted text is overwritten
-    (`secure_delete`, and the write-ahead log is emptied after each removal).
+    (`secure_delete`, and the write-ahead log is emptied after each removal
+    and after each failed save).
   - `history::UPGRADES` is permanent: only add steps to its end.
   - A failed write is never dropped: `history::Waiting` keeps it, and the
     thread tries again before the next change and once a minute. That is the
@@ -342,6 +343,9 @@ nests each module's enum. The pattern is documented in saola-panel's
 
 ## Resilience rules (binding)
 
+- No log line holds a notification's title or body, at any level, so never
+  log a whole value that carries them (`DaemonEvent`, `Message`,
+  `Notification`).
 - No panics — no `panic!`/`unwrap`/`expect` on any runtime path.
 - An absent service renders nothing rather than killing the process.
 - Every module maps to a signal, never a poll; nothing ticks without a

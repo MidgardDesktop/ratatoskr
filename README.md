@@ -227,9 +227,10 @@ in memory until it stops. A damaged database is moved to
 one is made. The daemon never deletes that file, and clearing history does not
 change it. Delete it by hand.
 
-The daemon's log is separate: it has the app name and title of each
-notification, and clearing history does not remove them from the system
-journal.
+The daemon's log is separate: it has the app name of each notification, never
+its title or body. Versions up to 0.3.1 also wrote each title to the system
+journal. This change does not remove those lines, and neither does clearing
+history.
 
 ### Changes and mistakes
 
