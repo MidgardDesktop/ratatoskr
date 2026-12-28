@@ -16,7 +16,7 @@
 
 [Unit]
 Description=Midgard notifications (ratatoskr) — daemon, toasts and notification centre
-Documentation=https://github.com/JorDunn/ratatoskr
+Documentation=https://github.com/MidgardDesktop/ratatoskr
 # PartOf (not just After=/WantedBy=): stopping or restarting
 # graphical-session.target (e.g. at logout) also stops this unit, so it
 # never outlives the session it exists to protect.

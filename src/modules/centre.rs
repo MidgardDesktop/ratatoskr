@@ -1,5 +1,5 @@
 //! The notification centre: the Midgard style guide §8's surface
-//! (<https://github.com/JorDunn/libmidgard/blob/libmidgard-v2.4.0/design/MIDGARD-STYLE-GUIDE.md>),
+//! (<https://github.com/MidgardDesktop/libmidgard/blob/libmidgard-v2.4.0/design/MIDGARD-STYLE-GUIDE.md>),
 //! 460 px wide, anchored 72 px from the top and 26 px from the right, its
 //! history grouped by application into collapsible groups, with a
 //! do-not-disturb toggle and a clear-all row.

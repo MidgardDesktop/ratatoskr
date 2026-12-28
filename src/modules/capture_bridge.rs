@@ -28,7 +28,7 @@
 //! Member names and signatures were verified against
 //! `/home/jordan/Developer/saola-capture/src/dbus.rs`; the bus, interface and
 //! object path names follow the shared Midgard naming rule, which
-//! JorDunn/saola-capture#2 applies on that side:
+//! MidgardDesktop/skuggsja#2 applies on that side:
 //! bus name and interface name `io.nodetwo.Midgard.Capture1`
 //! ([`CAPTURE_SERVICE_NAME`]/[`CAPTURE_INTERFACE`] — the freedesktop
 //! convention of interface name == bus name for a service's own primary

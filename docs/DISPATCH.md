@@ -7,7 +7,7 @@ lives in the `github-orchestrator` skill; keep only this repo's facts here.
 
 -   Owner: JorDunn
 -   Project: 2
--   Repo: JorDunn/ratatoskr
+-   Repo: MidgardDesktop/ratatoskr
 -   Promotion: epic
 -   Waiting: #14
 

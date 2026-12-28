@@ -3,7 +3,7 @@
 //! process, one runtime.
 //!
 //! The look and the timing follow the Midgard style guide at the pinned tag:
-//! <https://github.com/JorDunn/libmidgard/blob/libmidgard-v2.4.0/design/MIDGARD-STYLE-GUIDE.md>
+//! <https://github.com/MidgardDesktop/libmidgard/blob/libmidgard-v2.4.0/design/MIDGARD-STYLE-GUIDE.md>
 //!
 //! # The process shape (teaching note)
 //!
