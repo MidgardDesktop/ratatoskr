@@ -50,6 +50,7 @@ use midgard::{Chrome, Theme};
 
 use crate::modules::toast;
 use crate::store::{EntryKey, HistoryEntry, Store, invoke_action_policy};
+use crate::surface;
 
 // ---------------------------------------------------------------------
 // The view model: history, grouped by application.
@@ -449,7 +450,7 @@ impl Centre {
                 theme.sizes.notification_centre_padding,
                 theme.sizes.island_gap,
             ])
-            .style(midgard::style::container::popover(theme, Chrome::Shell))
+            .style(panel_style(theme))
             .into()
     }
 
@@ -476,6 +477,15 @@ impl Centre {
             _ => None,
         })
     }
+}
+
+/// The panel's style: `libmidgard`'s own, without a border where the theme has
+/// no outline ([`surface::without_empty_outline`]).
+fn panel_style(theme: &Theme) -> impl Fn(&iced::Theme) -> container::Style + use<> {
+    surface::without_empty_outline(
+        midgard::style::container::popover(theme, Chrome::Shell),
+        theme.ground(Chrome::Shell).elevation.popover.outline.a,
+    )
 }
 
 /// The answer to a dismissal: the bus ids that are owed a
@@ -587,6 +597,8 @@ fn clear_all_row<'a>(theme: &Theme) -> Element<'a, Message> {
 #[cfg(test)]
 mod tests {
     use std::time::{Instant, SystemTime};
+
+    use midgard::theme::Mode;
 
     use super::*;
     use crate::store::{Action as StoreAction, Limits, Notification, Urgency};
@@ -1144,5 +1156,37 @@ mod tests {
             ),
             Action::None
         );
+    }
+
+    // ------------------------------------------------------------------
+    // The panel's outline
+    // ------------------------------------------------------------------
+
+    fn styled(theme: &Theme) -> container::Style {
+        panel_style(theme)(&iced::Theme::Light)
+    }
+
+    fn upstream(theme: &Theme) -> container::Style {
+        midgard::style::container::popover(theme, Chrome::Shell)(&iced::Theme::Light)
+    }
+
+    #[test]
+    fn a_panel_whose_theme_has_no_outline_has_no_border_width() {
+        for theme in [Theme::classic(Mode::Light), Theme::classic(Mode::Dark)] {
+            let mut expected = upstream(&theme);
+            expected.border.width = 0.0;
+
+            assert_eq!(styled(&theme), expected);
+        }
+    }
+
+    #[test]
+    fn a_panel_whose_theme_has_an_outline_keeps_it() {
+        for theme in [Theme::index(Mode::Light), Theme::index(Mode::Dark)] {
+            let style = styled(&theme);
+
+            assert_eq!(style.border.width, theme.geometry.stroke.hairline);
+            assert_eq!(style, upstream(&theme));
+        }
     }
 }

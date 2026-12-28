@@ -1,5 +1,6 @@
 //! How big a layer-shell surface is, and where it sits, with room for the
-//! shadow around what it draws.
+//! shadow around what it draws. Also the one fix both surfaces' styles need
+//! where the box meets that shadow ([`without_empty_outline`]).
 //!
 //! # Why a surface is bigger than its card (teaching note)
 //!
@@ -12,8 +13,31 @@
 //! All of it is pure arithmetic on the theme: no compositor is needed to test
 //! it.
 
+use iced::widget::container;
 use midgard::theme::Shadow;
 use midgard::{Chrome, Theme};
+
+/// `themed`, a `libmidgard` container style, without a border where the
+/// theme's outline for it is fully transparent (`outline_alpha` is zero).
+///
+/// **A see-through border (teaching note).** `libmidgard` gives a theme with
+/// `outline = "none"` a transparent border one hairline wide. The `wgpu`
+/// renderer mixes the box's outermost pixel into the border's color, so a
+/// transparent one cuts a 1 px hole all round the box, and the desktop shows
+/// through it as a pale line. Pass the alpha of the theme's own outline, not
+/// of a faded color, so that an outline which is only fading keeps its width.
+pub fn without_empty_outline(
+    themed: impl Fn(&iced::Theme) -> container::Style,
+    outline_alpha: u8,
+) -> impl Fn(&iced::Theme) -> container::Style {
+    move |iced_theme| {
+        let mut style = themed(iced_theme);
+        if outline_alpha == 0 {
+            style.border.width = 0.0;
+        }
+        style
+    }
+}
 
 /// Space on each side of a surface's content, in logical pixels.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
