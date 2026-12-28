@@ -610,12 +610,29 @@ pub fn card_view<'a>(
         ))
         .into()
     } else {
-        card.style(midgard::style::container::notification_card(
-            theme,
-            Chrome::Shell,
-            alpha,
-        ))
-        .into()
+        card.style(card_style(theme, alpha)).into()
+    }
+}
+
+/// The normal card's style: `libmidgard`'s own, without a border where the
+/// theme has no outline.
+///
+/// **A see-through border (teaching note).** `libmidgard` gives a theme with
+/// `outline = "none"` a transparent border one hairline wide. The `wgpu`
+/// renderer mixes the card's outermost pixel into the border's color, so a
+/// transparent one cuts a 1 px hole all round the card, and the desktop shows
+/// through it as a pale line. The test is on the theme's outline, not the
+/// faded color, so that an outline which is only fading keeps its width.
+fn card_style(theme: &Theme, alpha: f32) -> impl Fn(&iced::Theme) -> container::Style + use<> {
+    let themed = midgard::style::container::notification_card(theme, Chrome::Shell, alpha);
+    let no_outline = theme.ground(Chrome::Shell).elevation.overlay.outline.a == 0;
+
+    move |iced_theme| {
+        let mut style = themed(iced_theme);
+        if no_outline {
+            style.border.width = 0.0;
+        }
+        style
     }
 }
 
@@ -1255,6 +1272,47 @@ mod tests {
             None,
             "the card the pointer was on just left the screen"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // The card's outline
+    // ------------------------------------------------------------------
+
+    fn styled(theme: &Theme, alpha: f32) -> container::Style {
+        card_style(theme, alpha)(&iced::Theme::Light)
+    }
+
+    fn upstream(theme: &Theme, alpha: f32) -> container::Style {
+        midgard::style::container::notification_card(theme, Chrome::Shell, alpha)(
+            &iced::Theme::Light,
+        )
+    }
+
+    /// Fully shown, part way through a fade and as good as gone.
+    const ALPHAS: [f32; 3] = [1.0, 0.5, 0.001];
+
+    #[test]
+    fn a_card_whose_theme_has_no_outline_has_no_border_width() {
+        for theme in [Theme::classic(Mode::Light), Theme::classic(Mode::Dark)] {
+            for alpha in ALPHAS {
+                let mut expected = upstream(&theme, alpha);
+                expected.border.width = 0.0;
+
+                assert_eq!(styled(&theme, alpha), expected, "alpha {alpha}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_whose_theme_has_an_outline_keeps_it_while_it_fades() {
+        for theme in [Theme::index(Mode::Light), Theme::index(Mode::Dark)] {
+            for alpha in ALPHAS.into_iter().chain([0.0]) {
+                let style = styled(&theme, alpha);
+
+                assert_eq!(style.border.width, theme.geometry.stroke.hairline);
+                assert_eq!(style, upstream(&theme, alpha), "alpha {alpha}");
+            }
+        }
     }
 
     // ------------------------------------------------------------------
