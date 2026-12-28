@@ -160,6 +160,13 @@ midgard-config = { git = "https://github.com/MidgardDesktop/libmidgard", tag = "
 # and `io.nodetwo.Midgard.Notifications1`) and consumes
 # `io.nodetwo.Midgard.Capture1`'s signals — one connection, one runtime, per
 # AGENTS.md's "never two runtimes" rule.
+# 2026-12-28: `wayland-client`, to hear that a screen was removed
+# (`src/outputs.rs`): `iced_layershell` 0.19 says nothing about the surfaces
+# that go with it. Already in the tree through `layershellev`, so nothing new
+# is built. Looked at: waiting for `window::Event::Closed` (never sent in this
+# case), and polling or asking niri over its own socket (a poll, and tied to
+# one compositor).
+wayland-client = "0.31"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 # The `[notifications]` table of `config.toml`, hand-walked over `toml::Table`
 # — never `#[derive(Deserialize)]`, per AGENTS.md's config rule (one bad value
