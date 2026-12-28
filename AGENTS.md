@@ -268,6 +268,13 @@ session. Surfaces do draw on one (confirmed by Jordan, 2026-12-25).
     Never invent a fallback screen height; `CentreClamp::Unavailable` (an
     unclamped, possibly overhanging centre) is the documented answer when a
     compositor will not stretch.
+  - **A surface is bigger than what it draws**, by the reach of the theme's
+    shadow (`src/surface.rs`: `elevation.overlay` for toasts,
+    `elevation.popover` for the centre). The margins shrink by the same
+    amount, so the content stays at `popover_top` and `shell_edge_gap`; the
+    band stops at the screen's edges. The input region is narrowed to the
+    content, so the band takes no clicks. A theme that changes only its
+    shadow respawns the surfaces.
   - **Every model change that touches history must resync the centre**, not
     just the toast stack — a `Notify` lands in history even when DND
     suppresses its toast. `Daemon::on_notify` batches both syncs.
