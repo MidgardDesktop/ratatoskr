@@ -57,10 +57,10 @@
 //!
 //! - **Travel** is a *leading spacer* that shrinks to zero
 //!   ([`slide_offset`]), on the easing of `motion.toast_in` — the same curve
-//!   the fade rides, so the slide and fade play as one movement. The toast
-//!   surface is declared exactly `sizes.notification_card_width` wide, and a
-//!   layer-shell surface has no canvas past its own negotiated size, so a
-//!   spacer one card wide pushes the card fully off the surface —
+//!   the fade rides, so the slide and fade play as one movement. The stack is
+//!   given exactly `sizes.notification_card_width` (the surface is wider only
+//!   by the band its shadow needs), so a spacer one card wide pushes the card
+//!   fully out of the stack —
 //!   indistinguishable from off-screen. (That is why 100% of the card width
 //!   stands in for the guide's 120%: anything past 100% is already
 //!   invisible.)

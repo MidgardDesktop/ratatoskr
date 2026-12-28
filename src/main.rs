@@ -42,6 +42,7 @@ mod dbus;
 mod history;
 mod modules;
 mod store;
+mod surface;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -52,8 +53,9 @@ use std::time::{Instant, SystemTime};
 
 use iced::futures::channel::{mpsc, oneshot};
 use iced::futures::{SinkExt, Stream, StreamExt};
-use iced::widget::Space;
-use iced::{Element, Subscription, Task, window};
+use iced::widget::{Space, container};
+use iced::{Element, Length, Subscription, Task, window};
+use iced_layershell::actions::ActionCallback;
 use iced_layershell::build_pattern::daemon;
 use iced_layershell::reexport::{Anchor, KeyboardInteractivity, Layer, NewLayerShellSettings};
 use iced_layershell::settings::{LayerShellSettings, Settings, StartMode};
@@ -247,9 +249,10 @@ enum CentreMode {
     /// Anchored Top|Bottom|Right at zero height: one frame of "compositor,
     /// how much room is there?".
     Measure,
-    /// Anchored Top|Right at exactly this many logical pixels — the content's
-    /// own height, clamped (see [`modules::centre::surface_height`]).
-    Hug(u32),
+    /// Anchored Top|Right around content of this size — its own height,
+    /// clamped (see [`modules::centre::surface_height`]), with room for the
+    /// shadow (see [`surface::centre`]).
+    Hug(surface::Geometry),
 }
 
 /// The centre surface the daemon currently has mapped, and what it was asked
@@ -279,10 +282,11 @@ enum CentreClamp {
     Unavailable,
 }
 
-/// The toast surface's layer-shell settings, sized for the stack's current
-/// declared height (`modules::toast::stack_height`).
+/// The toast surface's layer-shell settings, for the stack's current declared
+/// height (`modules::toast::stack_height`) and the room its shadow needs
+/// (`surface::toast`).
 ///
-/// Geometry is §5's, taken from tokens: `sizes.notification_card_width`
+/// Geometry is §5's, taken from tokens: a card is `sizes.notification_card_width`
 /// wide, `sizes.popover_top` below the screen top (the same offset
 /// saola-panel's popovers use, so a toast never collides with the panel) and
 /// `sizes.shell_edge_gap` (26 px) in from the right edge.
@@ -292,18 +296,15 @@ enum CentreClamp {
 /// `KeyboardInteractivity::None` is binding (AGENTS.md): a toast must never
 /// take the keyboard. `events_transparent: false` is the opposite — the card
 /// has to receive hover and clicks — which is precisely why the surface is
-/// resized to fit its content; see [`Daemon::sync_toast_surface`].
-fn toast_surface_settings(theme: &Theme, height: u32) -> NewLayerShellSettings {
+/// resized to fit its content (see [`Daemon::sync_toast_surface`]) and why its
+/// input region leaves out the shadow's band (see
+/// [`Daemon::on_surface_sized`]).
+fn toast_surface_settings(geometry: surface::Geometry) -> NewLayerShellSettings {
     NewLayerShellSettings {
         anchor: Anchor::Top | Anchor::Right,
         layer: Layer::Overlay,
-        size: Some((theme.sizes.notification_card_width.round() as u32, height)),
-        margin: Some((
-            theme.sizes.popover_top.round() as i32,
-            theme.sizes.shell_edge_gap.round() as i32,
-            0,
-            0,
-        )),
+        size: Some(geometry.size()),
+        margin: Some((geometry.margin_top, geometry.margin_right, 0, 0)),
         exclusive_zone: Some(0),
         keyboard_interactivity: KeyboardInteractivity::None,
         events_transparent: false,
@@ -351,11 +352,11 @@ fn centre_surface_settings(theme: &Theme, mode: CentreMode) -> NewLayerShellSett
             namespace,
             ..Default::default()
         },
-        CentreMode::Hug(height) => NewLayerShellSettings {
+        CentreMode::Hug(geometry) => NewLayerShellSettings {
             anchor: Anchor::Top | Anchor::Right,
             layer: Layer::Overlay,
-            size: Some((width, height)),
-            margin: Some((top, edge, 0, 0)),
+            size: Some(geometry.size()),
+            margin: Some((geometry.margin_top, geometry.margin_right, 0, 0)),
             exclusive_zone: Some(0),
             keyboard_interactivity: KeyboardInteractivity::OnDemand,
             events_transparent: false,
@@ -406,11 +407,11 @@ struct Daemon {
     windows: HashMap<window::Id, SurfaceRole>,
     /// The toast surface's Id, while one is mapped.
     toast_surface: Option<window::Id>,
-    /// The declared height the *currently mapped* toast surface was spawned
-    /// for. Compared against the stack's current height on every sync, so a
-    /// card arriving or leaving is noticed even though the surface's own Id
-    /// does not change on its own. See [`Daemon::sync_toast_surface`].
-    toast_surface_height: u32,
+    /// What the *currently mapped* toast surface was spawned for. Compared
+    /// against what the stack and the theme want on every sync, so a card
+    /// arriving or leaving is noticed even though the surface's own Id does
+    /// not change on its own. See [`Daemon::sync_toast_surface`].
+    toast_geometry: Option<surface::Geometry>,
     /// The centre surface, while one is mapped, and what it was spawned for.
     /// See [`Daemon::sync_centre_surface`].
     centre_surface: Option<CentreSurface>,
@@ -486,7 +487,7 @@ impl Daemon {
             centre: modules::centre::Centre::default(),
             windows: HashMap::new(),
             toast_surface: None,
-            toast_surface_height: 0,
+            toast_geometry: None,
             centre_surface: None,
             centre_clamp: CentreClamp::Unknown,
             connection: None,
@@ -661,10 +662,7 @@ impl Daemon {
                 ])
             }
 
-            // The compositor answered the measuring surface (see
-            // [`CentreMode::Measure`]). Nothing else in this daemon cares
-            // what size a surface was configured at — every other surface was
-            // spawned at a size this file chose.
+            // A surface is up: see `on_surface_sized`.
             Message::SurfaceSized(id, height) => self.on_surface_sized(id, height),
 
             Message::Toast(inner) => {
@@ -994,10 +992,12 @@ impl Daemon {
     /// never registered and falls through to the empty arm.
     fn view(&self, id: window::Id) -> Element<'_, Message> {
         match self.windows.get(&id) {
-            Some(SurfaceRole::Toasts) => self
-                .toasts
-                .view(&self.theme, &self.store, Instant::now())
-                .map(Message::Toast),
+            Some(SurfaceRole::Toasts) => padded(
+                self.surface_geometry(id),
+                self.toasts
+                    .view(&self.theme, &self.store, Instant::now())
+                    .map(Message::Toast),
+            ),
             Some(SurfaceRole::Centre) => {
                 // A measuring surface paints nothing on purpose: it exists
                 // only to be told how tall it was allowed to be, and it
@@ -1011,9 +1011,12 @@ impl Daemon {
                 ) {
                     return Space::new().into();
                 }
-                self.centre
-                    .view(&self.theme, &self.store, self.dnd_manual)
-                    .map(Message::Centre)
+                padded(
+                    self.surface_geometry(id),
+                    self.centre
+                        .view(&self.theme, &self.store, self.dnd_manual)
+                        .map(Message::Centre),
+                )
             }
             None => Space::new().into(),
         }
@@ -1024,29 +1027,18 @@ impl Daemon {
     fn subscription(&self) -> Subscription<Message> {
         let config = self.config_file.subscription().map(Message::Config);
 
-        // Only while a measuring surface is actually up. Gating it here means
-        // the daemon can never learn a clamp off a `Hug` surface — whose
-        // configured height is simply the height this file asked for, and
-        // recording *that* as the clamp would freeze the centre at whatever
-        // it happened to be the first time it opened.
-        let surface_size = if matches!(
-            self.centre_surface,
-            Some(CentreSurface {
-                mode: CentreMode::Measure,
-                ..
-            })
-        ) {
-            iced::event::listen_with(|event, _status, id| match event {
-                iced::Event::Window(window::Event::Opened { size, .. })
-                | iced::Event::Window(window::Event::Resized(size)) => Some(Message::SurfaceSized(
-                    id,
-                    size.height.round().max(0.0) as u32,
-                )),
-                _ => None,
-            })
-        } else {
-            Subscription::none()
-        };
+        // Every surface's size is heard: `on_surface_sized` sets the input
+        // region from it. Only a `Measure` surface can teach a clamp, which
+        // that function checks — a `Hug` surface's size is simply the size
+        // this file asked for.
+        let surface_size = iced::event::listen_with(|event, _status, id| match event {
+            iced::Event::Window(window::Event::Opened { size, .. })
+            | iced::Event::Window(window::Event::Resized(size)) => Some(Message::SurfaceSized(
+                id,
+                size.height.round().max(0.0) as u32,
+            )),
+            _ => None,
+        });
 
         Subscription::batch([
             Subscription::run(dbus_worker_stream),
@@ -1107,12 +1099,12 @@ impl Daemon {
     ///
     /// A layer-shell surface with `events_transparent: false` — which the
     /// toast surface must be, since a card is clickable — takes pointer input
-    /// across its **entire** declared area, drawn or not. A surface left
-    /// sized for three cards while one is showing would silently swallow
-    /// every click in the empty space below that card, which is most of the
-    /// time. Respawning at exactly `modules::toast::stack_height`'s answer
-    /// for the current stack keeps the clickable footprint equal to the
-    /// painted one.
+    /// across its input region, drawn or not. A surface left sized for three
+    /// cards while one is showing would silently swallow every click in the
+    /// empty space below that card, which is most of the time. Respawning at
+    /// `modules::toast::stack_height`'s answer for the current stack, with the
+    /// input region narrowed to it ([`Self::on_surface_sized`]), keeps the
+    /// clickable footprint equal to the cards'.
     ///
     /// The respawn is invisible: the surface holds no keyboard focus, and no
     /// animation state lives on it (every stopwatch is in [`store::Store`],
@@ -1121,40 +1113,35 @@ impl Daemon {
     /// Keyed on *height* rather than card count because Stage 6's action
     /// pills make two stacks of the same length different heights.
     fn sync_toast_surface(&mut self) -> Task<Message> {
-        let needed = modules::toast::stack_height(&self.theme, self.store.toasts());
+        let needed = match modules::toast::stack_height(&self.theme, self.store.toasts()) {
+            0 => None,
+            height => Some(surface::toast(&self.theme, height)),
+        };
         tracing::debug!(
             cards = self.store.toasts().len(),
-            needed,
+            ?needed,
             mapped = ?self.toast_surface,
-            mapped_height = self.toast_surface_height,
+            mapped_geometry = ?self.toast_geometry,
             "ratatoskr: toast surface sync"
         );
 
-        match (self.toast_surface, needed) {
-            (None, 0) => Task::none(),
-            (None, height) => {
-                let settings = toast_surface_settings(&self.theme, height);
-                let (id, task) = self.spawn_surface(SurfaceRole::Toasts, settings);
-                self.toast_surface = Some(id);
-                self.toast_surface_height = height;
-                task
-            }
-            (Some(id), 0) => {
-                self.toast_surface = None;
-                self.toast_surface_height = 0;
-                self.remove_surface(id)
-            }
-            (Some(id), height) if height != self.toast_surface_height => {
-                self.toast_surface_height = height;
-                let remove = self.remove_surface(id);
-                let settings = toast_surface_settings(&self.theme, height);
-                let (new_id, spawn) = self.spawn_surface(SurfaceRole::Toasts, settings);
-                self.toast_surface = Some(new_id);
-                Task::batch([remove, spawn])
-            }
-            // Already mapped at the right size.
-            _ => Task::none(),
+        // Already mapped at the right size, or rightly not mapped.
+        if needed == self.toast_geometry {
+            return Task::none();
         }
+        self.toast_geometry = needed;
+
+        let remove = match self.toast_surface.take() {
+            Some(id) => self.remove_surface(id),
+            None => Task::none(),
+        };
+        let Some(geometry) = needed else {
+            return remove;
+        };
+        let settings = toast_surface_settings(geometry);
+        let (id, spawn) = self.spawn_surface(SurfaceRole::Toasts, settings);
+        self.toast_surface = Some(id);
+        Task::batch([remove, spawn])
     }
 
     /// The mode the centre surface *should* be in right now, given the model
@@ -1164,26 +1151,24 @@ impl Daemon {
         if !self.centre.is_open() {
             return None;
         }
-        Some(match self.centre_clamp {
-            CentreClamp::Unknown => CentreMode::Measure,
-            CentreClamp::Measured(max) => CentreMode::Hug(modules::centre::surface_height(
-                &self.theme,
-                &modules::centre::group_history(&self.store),
-                Some(max),
-            )),
-            CentreClamp::Unavailable => CentreMode::Hug(modules::centre::surface_height(
-                &self.theme,
-                &modules::centre::group_history(&self.store),
-                None,
-            )),
-        })
+        let max = match self.centre_clamp {
+            CentreClamp::Unknown => return Some(CentreMode::Measure),
+            CentreClamp::Measured(max) => Some(max),
+            CentreClamp::Unavailable => None,
+        };
+        let height = modules::centre::surface_height(
+            &self.theme,
+            &modules::centre::group_history(&self.store),
+            max,
+        );
+        Some(CentreMode::Hug(surface::centre(&self.theme, height, max)))
     }
 
     /// Map, resize, or unmap the centre surface so its declared size always
     /// matches what the centre actually draws — [`Self::sync_toast_surface`]'s
     /// twin, and the same unmap-then-respawn dance for the same reason (a
     /// layer-shell surface takes pointer input across its whole declared
-    /// area, so the declared area has to equal the painted one).
+    /// area unless told otherwise, so the clickable area follows the content).
     ///
     /// # What a respawn costs here, and why it is still the right trade
     /// (teaching note)
@@ -1236,11 +1221,38 @@ impl Daemon {
         task
     }
 
-    /// The compositor configured a surface at some size. The only surface
-    /// this daemon does not already know the size of is the centre's
-    /// [`CentreMode::Measure`] surface — see [`CentreClamp`] for what the
-    /// answer means and why it is asked for this way.
+    /// What the surface `id` was spawned for, if it draws anything.
+    fn surface_geometry(&self, id: window::Id) -> Option<surface::Geometry> {
+        if self.toast_surface == Some(id) {
+            return self.toast_geometry;
+        }
+        match self.centre_surface {
+            Some(CentreSurface {
+                id: centre,
+                mode: CentreMode::Hug(geometry),
+            }) if centre == id => Some(geometry),
+            _ => None,
+        }
+    }
+
+    /// The compositor configured a surface at some size.
+    ///
+    /// For a surface that draws something, this is the first moment it is
+    /// sure to exist, so its input region is narrowed to the content here: the
+    /// band around it, where the shadow is, lets clicks through to the window
+    /// below.
+    ///
+    /// The only surface this daemon does not already know the size of is the
+    /// centre's [`CentreMode::Measure`] surface — see [`CentreClamp`] for what
+    /// the answer means and why it is asked for this way.
     fn on_surface_sized(&mut self, id: window::Id, height: u32) -> Task<Message> {
+        if let Some(geometry) = self.surface_geometry(id) {
+            let (x, y, width, height) = geometry.input_rect();
+            return Task::done(Message::SetInputRegion {
+                id,
+                callback: ActionCallback::new(move |region| region.add(x, y, width, height)),
+            });
+        }
         let Some(surface) = self.centre_surface else {
             return Task::none();
         };
@@ -1413,6 +1425,26 @@ impl Daemon {
     }
 }
 
+/// A surface's content, inset from its edges by the band its shadow needs.
+fn padded(
+    geometry: Option<surface::Geometry>,
+    content: Element<'_, Message>,
+) -> Element<'_, Message> {
+    let band = geometry
+        .map(|geometry| geometry.padding)
+        .unwrap_or_default();
+    container(content)
+        .padding(iced::Padding {
+            top: band.top as f32,
+            right: band.right as f32,
+            bottom: band.bottom as f32,
+            left: band.left as f32,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
 /// The theme-and-config values `store.rs` works from. Built at boot, and its
 /// `history_cap` refreshed on every config reload; see [`store::Limits`] for
 /// what each one bounds.
@@ -1477,10 +1509,8 @@ enum Message {
     /// Wraps [`modules::centre::Message`] — the centre's group toggles,
     /// dismissals, DND toggle, Escape and focus loss.
     Centre(modules::centre::Message),
-    /// The compositor configured a surface at a size this daemon did not
-    /// choose. Only the centre's [`CentreMode::Measure`] surface is ever in
-    /// that position; carries the surface's id and its configured height in
-    /// logical pixels. See [`CentreClamp`].
+    /// The compositor configured a surface: its id and its height in logical
+    /// pixels. See [`Daemon::on_surface_sized`].
     SurfaceSized(window::Id, u32),
     /// The history thread has read what earlier runs saved. Empty if there is
     /// no usable database.
@@ -1953,6 +1983,7 @@ mod tests {
         let (CentreMode::Hug(one), CentreMode::Hug(two)) = (one_row, two_rows) else {
             panic!("a measured clamp means the centre is in Hug mode: {one_row:?} {two_rows:?}");
         };
+        let (one, two) = (one.content_height, two.content_height);
         assert!(two > one, "a second row makes the centre taller");
         assert!(
             two - one < one,
@@ -2063,10 +2094,14 @@ mod tests {
         );
     }
 
+    fn hug(theme: &Theme, height: u32) -> CentreMode {
+        CentreMode::Hug(surface::centre(theme, height, None))
+    }
+
     #[test]
     fn the_centre_is_460_wide_at_the_height_it_was_asked_for() {
         let theme = Theme::default();
-        let settings = centre_surface_settings(&theme, CentreMode::Hug(320));
+        let settings = centre_surface_settings(&theme, hug(&theme, 320));
 
         assert_eq!(
             settings.size,
@@ -2078,7 +2113,7 @@ mod tests {
     #[test]
     fn the_centre_is_anchored_72_from_the_top_and_26_from_the_right() {
         let theme = Theme::default();
-        let settings = centre_surface_settings(&theme, CentreMode::Hug(320));
+        let settings = centre_surface_settings(&theme, hug(&theme, 320));
 
         assert_eq!(
             settings.margin,
@@ -2092,7 +2127,7 @@ mod tests {
     #[test]
     fn the_centre_takes_the_keyboard_on_demand_and_the_pointer_always() {
         let theme = Theme::default();
-        let settings = centre_surface_settings(&theme, CentreMode::Hug(320));
+        let settings = centre_surface_settings(&theme, hug(&theme, 320));
 
         assert_eq!(
             settings.keyboard_interactivity,
@@ -2163,8 +2198,16 @@ mod tests {
     #[test]
     fn the_toast_and_the_centre_share_one_screen_edge_inset() {
         let theme = Theme::default();
-        let toast = toast_surface_settings(&theme, 95).margin;
-        let centre = centre_surface_settings(&theme, CentreMode::Hug(320)).margin;
+        // Each surface's margin differs by the band its own shadow needs, so
+        // what is shared is where the content starts.
+        let content_at = |geometry: surface::Geometry| {
+            (
+                geometry.margin_top + geometry.padding.top as i32,
+                geometry.margin_right + geometry.padding.right as i32,
+            )
+        };
+        let toast = content_at(surface::toast(&theme, 95));
+        let centre = content_at(surface::centre(&theme, 320, None));
 
         assert_eq!(
             toast, centre,
@@ -2201,8 +2244,14 @@ mod tests {
                 "{}: {centre}",
                 theme.id
             );
-            assert_eq!(daemon.toast_surface_height, card.round() as u32);
-            assert_eq!(centre_mode(&daemon), CentreMode::Hug(centre.round() as u32));
+            assert_eq!(
+                daemon.toast_geometry,
+                Some(surface::toast(&theme, card.round() as u32))
+            );
+            assert_eq!(
+                centre_mode(&daemon),
+                CentreMode::Hug(surface::centre(&theme, centre.round() as u32, Some(4000)))
+            );
         }
     }
 
@@ -2259,22 +2308,54 @@ mod tests {
         assert_eq!(daemon.centre_surface.map(|surface| surface.id), centre);
     }
 
+    fn toast_height(daemon: &Daemon) -> u32 {
+        daemon
+            .toast_geometry
+            .expect("a toast is up, so its surface is mapped")
+            .content_height
+    }
+
+    /// The default theme with a longer shadow and nothing else changed.
+    fn longer_shadow_theme() -> Theme {
+        let mut theme = Theme::default();
+        let elevation = &mut theme.shell.elevation;
+        for level in [&mut elevation.popover, &mut elevation.overlay] {
+            level.shadow = Theme::classic(Mode::Light).shell.elevation.overlay.shadow;
+        }
+        theme
+    }
+
+    #[test]
+    fn a_new_shadow_respawns_both_surfaces_with_room_for_it() {
+        let mut daemon = open_centre_daemon();
+        let _ = daemon.on_notify(notify_request(1, "slack"));
+        let toast = daemon.toast_surface.expect("mapped");
+        let centre = daemon.centre_surface.expect("mapped").id;
+        let heights = toast_height(&daemon);
+
+        let _ = daemon.on_theme_changed(Arc::new(longer_shadow_theme()));
+
+        assert_ne!(daemon.toast_surface.expect("mapped"), toast);
+        assert_ne!(daemon.centre_surface.expect("mapped").id, centre);
+        assert_eq!(toast_height(&daemon), heights, "the cards did not change");
+    }
+
     #[test]
     fn larger_text_changes_the_declared_toast_and_centre_heights() {
         let mut daemon = open_centre_daemon();
         let _ = daemon.on_notify(notify_request(1, "slack"));
-        let toast_before = daemon.toast_surface_height;
+        let toast_before = toast_height(&daemon);
         let CentreMode::Hug(centre_before) = centre_mode(&daemon) else {
             panic!("a measured clamp means the centre hugs");
         };
 
         let _ = daemon.on_theme_changed(Arc::new(larger_text_theme()));
 
-        assert!(daemon.toast_surface_height > toast_before);
+        assert!(toast_height(&daemon) > toast_before);
         let CentreMode::Hug(centre_after) = centre_mode(&daemon) else {
             panic!("the centre stays in hug mode");
         };
-        assert!(centre_after > centre_before);
+        assert!(centre_after.content_height > centre_before.content_height);
         assert_eq!(daemon.limits.history_cap, daemon.config.history_cap);
     }
 
