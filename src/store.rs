@@ -652,9 +652,9 @@ pub fn effective_dnd(manual: bool, recording: bool) -> bool {
 /// lands in history either way — see [`Store::notify`]).
 ///
 /// Recording auto-DND suppresses **everything**, including
-/// [`Urgency::Critical`] — "no toast is ever burned into a screencast" is
-/// unconditional (AGENTS.md's DND policy bullet), so this checks `recording
-/// ` first and short-circuits before urgency is even consulted. Manual DND
+/// [`Urgency::Critical`] — the "NEVER recording auto-DND" of AGENTS.md's DND
+/// policy bullet is unconditional, so this checks `recording_dnd` first and
+/// short-circuits before urgency is even consulted. Manual DND
 /// suppresses everything **except** critical urgency when
 /// `critical_bypasses_dnd` is configured on (the config's own
 /// `critical-bypasses-dnd` knob, default `true` — see `config.rs`).
@@ -831,9 +831,10 @@ pub enum NotifyEffect {
     /// **new** history entry is appended, because this is genuinely a
     /// second, distinct notification, not an update to the first one.
     SameAppReplacedToast,
-    /// DND suppressed this notification: no toast was touched at all, but
-    /// it still landed in history (following the same replace-or-append
-    /// rule as any other notification).
+    /// DND suppressed this notification: nothing new entered the toast stack
+    /// (a toast it explicitly replaces took the new content), and it landed
+    /// in history (following the same replace-or-append rule as any other
+    /// notification).
     SuppressedByDnd,
 }
 
@@ -1016,9 +1017,12 @@ impl Store {
     ///
     /// # Priority order (highest first)
     ///
-    /// 1. **Suppressed** — never touches the toast stack. History still
+    /// 1. **Suppressed** — nothing new enters the toast stack. History still
     ///    follows the `replaces_id` rule below (an app can still "update"
-    ///    its own suppressed notification while DND is on).
+    ///    its own suppressed notification while DND is on). A toast with that
+    ///    id that is already in the stack takes the new content and its clock
+    ///    restarts, so it never comes back with old text, and one that stops
+    ///    being critical counts down again.
     /// 2. **Explicit replace** (`replaces_id != 0`) — if a toast with that
     ///    id is currently on screen, its content is replaced in place and
     ///    its stopwatch reset ([`NotifyEffect::Replaced`]). If no toast
@@ -1044,19 +1048,15 @@ impl Store {
         limits: &Limits,
     ) -> NotifyEffect {
         if suppress_toast {
+            if replaces_id != 0 {
+                self.replace_toast(&notification, replaces_id, now);
+            }
             self.upsert_history(notification, replaces_id, limits.history_cap);
             return NotifyEffect::SuppressedByDnd;
         }
 
         if replaces_id != 0 {
-            if let Some(toast) = self
-                .toasts
-                .iter_mut()
-                .find(|t| t.notification.id == replaces_id)
-            {
-                toast.notification = notification.clone();
-                toast.stopwatch.reset(now);
-            } else {
+            if !self.replace_toast(&notification, replaces_id, now) {
                 self.push_toast(notification.clone(), limits.toast_max_stack, now);
             }
             self.upsert_history(notification, replaces_id, limits.history_cap);
@@ -1077,6 +1077,26 @@ impl Store {
         self.push_toast(notification.clone(), limits.toast_max_stack, now);
         self.upsert_history(notification, 0, limits.history_cap);
         NotifyEffect::NewToast
+    }
+
+    /// Gives the toast with id `replaces_id` this content and restarts its
+    /// clock. Returns false if the stack has no such toast.
+    fn replace_toast(
+        &mut self,
+        notification: &Notification,
+        replaces_id: u32,
+        now: Instant,
+    ) -> bool {
+        let Some(toast) = self
+            .toasts
+            .iter_mut()
+            .find(|t| t.notification.id == replaces_id)
+        else {
+            return false;
+        };
+        toast.notification = notification.clone();
+        toast.stopwatch.reset(now);
+        true
     }
 
     /// Drops the oldest history entries until at most `cap` are left; `0`
@@ -2216,6 +2236,96 @@ mod tests {
         assert_eq!(store.history()[0].notification.summary, "Second wind");
     }
 
+    // ------------------------------------------------------------------
+    // Store — a replacement while popups are suppressed
+    // ------------------------------------------------------------------
+
+    /// What `main.rs` passes as `suppress_toast` for a normal notification
+    /// during do not disturb, and during a recording.
+    fn suppressions() -> [(&'static str, bool); 2] {
+        let normal = Urgency::Normal;
+        [
+            (
+                "do not disturb",
+                should_suppress_toast(normal, true, false, true),
+            ),
+            (
+                "recording",
+                should_suppress_toast(normal, false, true, true),
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_suppressed_replacement_gives_the_popup_the_new_content() {
+        for (case, suppress) in suppressions() {
+            let now = Instant::now();
+            let mut store = Store::new();
+            let limits = limits();
+            store.notify(notification(1, "app-a"), 0, false, now, &limits);
+
+            let mut replacement = notification(1, "app-a");
+            replacement.summary = "Updated".to_string();
+            replacement.actions = vec![Action {
+                key: "open".to_string(),
+                label: "Open".to_string(),
+            }];
+            replacement.urgency = Urgency::Low;
+            let later = now + Duration::from_secs(1);
+            let effect = store.notify(replacement.clone(), 1, suppress, later, &limits);
+
+            assert_eq!(effect, NotifyEffect::SuppressedByDnd, "{case}");
+            assert_eq!(store.toasts().len(), 1, "{case}");
+            assert_eq!(store.toasts()[0].notification, replacement, "{case}");
+            assert_eq!(store.history().len(), 1, "{case}");
+            assert_eq!(store.history()[0].notification, replacement, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_suppressed_replacement_with_no_popup_adds_none() {
+        for (case, suppress) in suppressions() {
+            let now = Instant::now();
+            let mut store = Store::new();
+            let limits = limits();
+            store.notify(notification(1, "app-a"), 0, false, now, &limits);
+            store.dismiss_toast(1);
+            // Another app's popup, which the replacement must leave alone.
+            store.notify(notification(2, "app-b"), 0, false, now, &limits);
+
+            let mut replacement = notification(1, "app-a");
+            replacement.summary = "Updated".to_string();
+            store.notify(replacement, 1, suppress, now, &limits);
+
+            let ids: Vec<u32> = store.toasts().iter().map(|t| t.notification.id).collect();
+            assert_eq!(ids, vec![2], "{case}");
+            assert_eq!(store.toasts()[0].notification.summary, "Summary", "{case}");
+            assert_eq!(store.history()[0].notification.summary, "Updated", "{case}");
+        }
+    }
+
+    #[test]
+    fn a_critical_popup_replaced_by_a_normal_one_while_suppressed_expires() {
+        for (case, suppress) in suppressions() {
+            let now = Instant::now();
+            let mut store = Store::new();
+            let limits = limits();
+            let critical = notification_with_urgency(1, "app-a", Urgency::Critical);
+            store.notify(critical, 0, false, now, &limits);
+
+            // Far longer than any countdown: the new one starts at the
+            // replacement, so the card is not already over.
+            let later = now + Duration::from_secs(3600);
+            store.notify(notification(1, "app-a"), 1, suppress, later, &limits);
+            assert!(store.expire_toasts(later, &limits).is_empty(), "{case}");
+
+            let rest = Duration::from_millis(u64::from(limits.toast_idle_ms));
+            let envelope = Duration::from_millis(u64::from(limits.toast_envelope_ms));
+            let end = later + rest + envelope;
+            assert_eq!(store.expire_toasts(end, &limits), vec![1], "{case}");
+        }
+    }
+
     #[test]
     fn same_app_new_id_replaces_toast_card_but_appends_new_history_entry() {
         let now = Instant::now();
@@ -2262,7 +2372,7 @@ mod tests {
     }
 
     #[test]
-    fn suppressed_replace_updates_history_in_place_without_touching_toasts() {
+    fn suppressed_replace_updates_history_and_the_toast_without_adding_one() {
         let now = Instant::now();
         let mut store = Store::new();
         let limits = limits();
@@ -2275,12 +2385,10 @@ mod tests {
         let effect = store.notify(replacement, 1, true, later, &limits);
 
         assert_eq!(effect, NotifyEffect::SuppressedByDnd);
-        // The existing toast (shown before DND engaged) is left as-is —
-        // still carrying the original notification's summary, "Summary"
-        // (the `notification()` helper's fixed default), not the
-        // suppressed replacement's.
+        // The toast shown before DND engaged takes the new content, and no
+        // second one is added.
         assert_eq!(store.toasts().len(), 1);
-        assert_eq!(store.toasts()[0].notification.summary, "Summary");
+        assert_eq!(store.toasts()[0].notification.summary, "Suppressed update");
         // History reflects the update.
         assert_eq!(store.history().len(), 1);
         assert_eq!(store.history()[0].notification.summary, "Suppressed update");
