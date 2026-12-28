@@ -410,6 +410,11 @@ nests each module's enum. The pattern is documented in saola-panel's
   `$MIDGARD_CONFIG_DIR` → `$XDG_CONFIG_HOME/midgard` → `~/.config/midgard`,
   then `$XDG_CONFIG_DIRS`. The watcher runs on `midgard-config`'s own
   thread; it is the library's runtime, not one this crate builds.
+- **Settings page**: `contrib/pages/notifications.toml` is what `ivaldi` draws
+  these settings from (`docs/PAGE-FORMAT.md` in MidgardDesktop/ivaldi; the
+  PKGBUILD installs it in `/usr/share/midgard/pages`). A new or changed setting
+  changes the page in the same commit; tests in `src/config.rs` compare the
+  two. After an edit, run `ivaldi check-page` on it (not part of the gate).
 - **Dependencies**: every non-trivial addition carries a dated survey
   comment in Cargo.toml (alternatives considered, why they lost — read
   capture's Cargo.toml for the voice).

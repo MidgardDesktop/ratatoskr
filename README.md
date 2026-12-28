@@ -173,12 +173,31 @@ dnd-default = false
 history-cap = 100
 
 # Let a critical-urgency notification show as a toast even while manual
-# do-not-disturb is on. Never applies to auto-DND while saola-capture is
-# recording — a critical toast is never burned into a screencast.
+# do-not-disturb is on. Never applies to auto-DND while Midgard's capture
+# app is recording the screen. Other screen recorders and screen sharing
+# are not detected, so a critical toast shows in them.
 critical-bypasses-dnd = true
 
 # [notifications.apps] is reserved for per-app rules and is ignored for now.
 ```
+
+### Settings page
+
+The app ships a settings page file, `contrib/pages/notifications.toml`.
+[ivaldi](https://github.com/MidgardDesktop/ivaldi), the Midgard settings app,
+reads it and draws a "Notifications" page for the three settings above. The
+Arch package installs it as `/usr/share/midgard/pages/notifications.toml`. If
+you installed by hand, copy it to `~/.local/share/midgard/pages/`. `ivaldi`
+looks for page files when it starts.
+
+After a change to the file, check it with an `ivaldi` that has page files:
+
+```bash
+ivaldi check-page contrib/pages/notifications.toml
+```
+
+`cargo test` checks that its keys, ranges and defaults are the ones the daemon
+uses.
 
 ### History limits
 
