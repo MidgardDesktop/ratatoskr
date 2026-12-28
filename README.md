@@ -144,6 +144,10 @@ screen, so that they are not in the recording. The capture app reports a
 recording only after it has started, so the first frames can still show a
 toast.
 
+An app can update a notification while popups are hidden or do not disturb
+is on. A toast that is still in the stack takes the new content and starts
+its countdown again. A toast that has already left does not come back.
+
 A toast's countdown keeps running while it is hidden. When the centre is
 closed and no recording runs, the toasts that are left are shown again. An
 urgent toast stays until you dismiss it, unless newer toasts take its place

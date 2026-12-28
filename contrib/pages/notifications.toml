@@ -27,7 +27,8 @@ key = "critical-bypasses-dnd"
 label = "Show critical notifications during do not disturb"
 help = """\
     A critical notification still shows as a popup while do not disturb is on. \
-    It never does while Midgard's capture app is recording the screen. \
+    While Midgard's capture app records the screen, popups are hidden, \
+    but the first frames can still show one. \
     Other screen recorders and screen sharing are not detected."""
 default = true
 

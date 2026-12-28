@@ -344,12 +344,13 @@ session. Surfaces do draw on one (confirmed by Jordan, 2026-12-25).
   `io.nodetwo.Midgard.Capture1` signals. Never change names or semantics
   without Jordan's sign-off.
 - **DND policy**: `effective_dnd = manual || recording`. Critical urgency
-  bypasses manual DND (config-gated) but NEVER recording auto-DND — no
-  toast is ever burned into a screencast. Toasts already on screen are
-  unmapped when a recording starts (see `Toasts` above). `RecordingStarted`
-  arrives only after the capture app has encoded its first frame, so the
-  first frames can still hold a toast. Suppressed notifications still
-  land in history. `recording` turns on for `RecordingStarted` and off for
+  bypasses manual DND (config-gated) but NEVER recording auto-DND. Toasts
+  already on screen are unmapped when a recording starts (see `Toasts`
+  above). `RecordingStarted` arrives only after the capture app has encoded
+  its first frame, so the first frames can still show a toast. Suppressed
+  notifications still land in history and add nothing to the stack, but a
+  suppressed `replaces_id` update of a toast that is in the stack gives that
+  toast the new content and restarts its clock. `recording` turns on for `RecordingStarted` and off for
   **either** `RecordingFinished` or `Error` (a failed recording emits one or
   the other, never both — `modules::capture_bridge`'s module doc comment),
   plus a `NameOwnerChanged` leak guard if `saola-capture` vanishes off the

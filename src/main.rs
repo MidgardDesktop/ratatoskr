@@ -2603,6 +2603,41 @@ mod tests {
             .content_height
     }
 
+    /// An update of notification 1 that makes its card taller.
+    fn update_with_a_button() -> NotifyRequest {
+        NotifyRequest {
+            replaces_id: 1,
+            actions: unpack_actions(&strings(&["open", "Open"])),
+            ..notify_request(1, "slack")
+        }
+    }
+
+    #[test]
+    fn an_update_during_do_not_disturb_resizes_the_popup_on_screen() {
+        let mut daemon = toast_daemon();
+        let before = toast_height(&daemon);
+        daemon.dnd_manual = true;
+
+        let _ = daemon.on_notify(update_with_a_button());
+
+        assert!(toast_height(&daemon) > before);
+    }
+
+    #[test]
+    fn an_update_during_a_recording_is_shown_only_after_it() {
+        let mut daemon = toast_daemon();
+        let before = toast_height(&daemon);
+        daemon.recording_dnd = true;
+        let _ = daemon.sync_toast_surface();
+
+        let _ = daemon.on_notify(update_with_a_button());
+        assert_eq!(daemon.toast_surface, None);
+
+        daemon.recording_dnd = false;
+        let _ = daemon.sync_toast_surface();
+        assert!(toast_height(&daemon) > before);
+    }
+
     /// The default theme with a longer shadow and nothing else changed.
     fn longer_shadow_theme() -> Theme {
         let mut theme = Theme::default();
