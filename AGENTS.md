@@ -18,22 +18,22 @@ stage and says so in its handoff. A stale AGENTS.md is a bug.
 > Status: **v0.1 feature-complete, reviewed.**
 >
 > **2026-12-25 — settings moved to the shared Midgard config file**
-> (JorDunn/ratatoskr#16, breaking). They are the `[notifications]` table of
+> (MidgardDesktop/ratatoskr#16, breaking). They are the `[notifications]` table of
 > `~/.config/midgard/config.toml`; `notifications.toml` is no longer read,
 > and `src/config_watch.rs` and the direct `inotify` dependency are gone.
 > Older entries below describe the old file.
 >
-> **2026-12-25 — history is kept on disk** (JorDunn/ratatoskr#18), in
+> **2026-12-25 — history is kept on disk** (MidgardDesktop/ratatoskr#18), in
 > `~/.local/state/midgard/ratatoskr/state.db`, through the `state` feature of
 > `midgard-config`. See "History on disk" under Architecture. No one has
 > checked a centre with restored entries on a real screen yet.
 >
-> Work is tracked as GitHub issues in JorDunn/ratatoskr, with this repo's
+> Work is tracked as GitHub issues in MidgardDesktop/ratatoskr, with this repo's
 > settings (board, branches, gate, what needs Jordan) in `docs/DISPATCH.md`.
 > PLAN.md is the v0.1 build plan; its binding sections still hold.
 >
 > **2026-12-25 — the theme is live `libmidgard`**
-> (JorDunn/ratatoskr#15). `saola-theme` is gone; `libmidgard-v2.4.0` with the
+> (MidgardDesktop/ratatoskr#15). `saola-theme` is gone; `libmidgard-v2.4.0` with the
 > `live` feature takes its place. `Daemon` holds an `Arc<Theme>` from
 > `midgard::live::initial()` and follows `midgard::live::subscription()`, so
 > toasts and the centre restyle when `~/.config/midgard/theme.toml` or the
@@ -46,7 +46,7 @@ stage and says so in its handoff. A stale AGENTS.md is a bug.
 > section numbers. No one has checked the themes on a real screen yet.
 >
 > **2026-12-25 — the app is now `ratatoskr`**, with `midgard-notifications`
-> as an alias (JorDunn/saola-notifications#5). The systemd user unit is
+> as an alias (MidgardDesktop/ratatoskr#5). The systemd user unit is
 > `midgard-notifications.service` and starts `/usr/bin/ratatoskr`. Release
 > tags are `v<version>`; the old `saola-notifications-v*` tags stay, and
 > `release-plz.yml` carried a bridge between the two until v0.3.0 was out;
@@ -62,12 +62,12 @@ stage and says so in its handoff. A stale AGENTS.md is a bug.
 > everything seems to work. No one has measured it against the style guide.
 >
 > **2026-12-25 — the D-Bus names moved to the Midgard names**
-> (JorDunn/saola-notifications#4, approved by Jordan):
+> (MidgardDesktop/ratatoskr#4, approved by Jordan):
 > `io.saola.Notifications1` is now `io.nodetwo.Midgard.Notifications1`, and
 > the consumed `io.saola.Capture1` is now `io.nodetwo.Midgard.Capture1`, with
 > object paths to match. There is no fallback to the old names. Release and
-> install this together with JorDunn/saola-capture#2 and
-> JorDunn/saola-panel#27. `org.freedesktop.Notifications` is unchanged.
+> install this together with MidgardDesktop/skuggsja#2 and
+> MidgardDesktop/hlidskjalf#27. `org.freedesktop.Notifications` is unchanged.
 >
 > **2026-09-06 — the theme pin is `saola-theme-v0.15.0`.** That tag closes
 > all nine gaps `docs/UPSTREAM-THEME-DEBT.md` recorded against v0.13.0, and
@@ -357,7 +357,7 @@ nests each module's enum. The pattern is documented in saola-panel's
   come from the running `Theme`; layout sizes (`SIZES`) and fixed timings
   (`BEHAVIOUR`) are the same in every theme. No local color or shape
   decision.
-- The UI spec is the [Midgard style guide](https://github.com/JorDunn/libmidgard/blob/libmidgard-v2.4.0/design/MIDGARD-STYLE-GUIDE.md)
+- The UI spec is the [Midgard style guide](https://github.com/MidgardDesktop/libmidgard/blob/libmidgard-v2.4.0/design/MIDGARD-STYLE-GUIDE.md)
   at the pinned tag: §5 (layout sizes), §6 (behaviour and motion, including
   notification popups) and §8 (notification card, notification centre). Move
   every link to it with every pin bump; never vendor a copy.

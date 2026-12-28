@@ -73,7 +73,7 @@ use iced::widget::image;
 /// and again whenever the theme changes.
 ///
 /// Style guide section numbers in this file are those of
-/// <https://github.com/JorDunn/libmidgard/blob/libmidgard-v2.4.0/design/MIDGARD-STYLE-GUIDE.md>.
+/// <https://github.com/MidgardDesktop/libmidgard/blob/libmidgard-v2.4.0/design/MIDGARD-STYLE-GUIDE.md>.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Limits {
     /// `sizes.icon_tile` — the notification card's

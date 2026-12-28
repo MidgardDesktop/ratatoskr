@@ -20,9 +20,9 @@ planned features work: the freedesktop notification daemon, the toast stack,
 the notification centre, and a bridge that turns saola-capture signals into
 native toasts and turns on do-not-disturb during a recording. History is kept
 on disk and is still there after a restart; see "What is stored," below. See the
-[releases page](https://github.com/JorDunn/ratatoskr/releases) for versions.
+[releases page](https://github.com/MidgardDesktop/ratatoskr/releases) for versions.
 The user interface follows the
-[Midgard style guide](https://github.com/JorDunn/libmidgard/blob/libmidgard-v2.4.0/design/MIDGARD-STYLE-GUIDE.md);
+[Midgard style guide](https://github.com/MidgardDesktop/libmidgard/blob/libmidgard-v2.4.0/design/MIDGARD-STYLE-GUIDE.md);
 no one has measured the result against it.
 [PLAN.md](PLAN.md) has the staged build plan. [AGENTS.md](AGENTS.md) has agent
 conventions. [docs/REVIEW-v0.1.md](docs/REVIEW-v0.1.md) has the version 0.1

@@ -1,7 +1,7 @@
 //! The toast stack: the notification card of the Midgard style guide §8,
 //! with the popup timing of §6 ("Notification popups"). The guide, at the tag
 //! this crate pins:
-//! <https://github.com/JorDunn/libmidgard/blob/libmidgard-v2.4.0/design/MIDGARD-STYLE-GUIDE.md>
+//! <https://github.com/MidgardDesktop/libmidgard/blob/libmidgard-v2.4.0/design/MIDGARD-STYLE-GUIDE.md>
 //!
 //! Lifted from `saola-capture::modules::toast` — the interim implementation
 //! that repo wrote explicitly to be handed over here — and generalized from

@@ -18,7 +18,7 @@ pkgver=@PKGVER@
 pkgrel=1
 pkgdesc='Ratatoskr, the notification daemon, toast popups and notification centre for the Midgard desktop environment (niri)'
 arch=('x86_64' 'aarch64')
-url='https://github.com/JorDunn/ratatoskr'
+url='https://github.com/MidgardDesktop/ratatoskr'
 license=('MIT OR Apache-2.0')
 # The package was called saola-notifications, up to 0.2.0. For a package you
 # build and install yourself it is `conflicts` that does the work: pacman asks
