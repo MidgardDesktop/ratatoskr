@@ -79,6 +79,7 @@ use crate::store::{
     ExpiryPolicy, Notification, Store, ToastEntry, Urgency, action_pills, default_action,
     expiry_policy, invoke_action_policy,
 };
+use crate::surface;
 
 /// How many lines of body text a card reserves room for.
 ///
@@ -625,25 +626,12 @@ pub fn card_view<'a>(
 }
 
 /// The normal card's style: `libmidgard`'s own, without a border where the
-/// theme has no outline.
-///
-/// **A see-through border (teaching note).** `libmidgard` gives a theme with
-/// `outline = "none"` a transparent border one hairline wide. The `wgpu`
-/// renderer mixes the card's outermost pixel into the border's color, so a
-/// transparent one cuts a 1 px hole all round the card, and the desktop shows
-/// through it as a pale line. The test is on the theme's outline, not the
-/// faded color, so that an outline which is only fading keeps its width.
+/// theme has no outline ([`surface::without_empty_outline`]).
 fn card_style(theme: &Theme, alpha: f32) -> impl Fn(&iced::Theme) -> container::Style + use<> {
-    let themed = midgard::style::container::notification_card(theme, Chrome::Shell, alpha);
-    let no_outline = theme.ground(Chrome::Shell).elevation.overlay.outline.a == 0;
-
-    move |iced_theme| {
-        let mut style = themed(iced_theme);
-        if no_outline {
-            style.border.width = 0.0;
-        }
-        style
-    }
+    surface::without_empty_outline(
+        midgard::style::container::notification_card(theme, Chrome::Shell, alpha),
+        theme.ground(Chrome::Shell).elevation.overlay.outline.a,
+    )
 }
 
 /// §8's icon tile (`sizes.icon_tile`): the notification's own decoded image
