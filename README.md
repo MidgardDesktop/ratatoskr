@@ -173,8 +173,9 @@ dnd-default = false
 history-cap = 100
 
 # Let a critical-urgency notification show as a toast even while manual
-# do-not-disturb is on. Never applies to auto-DND while saola-capture is
-# recording — a critical toast is never burned into a screencast.
+# do-not-disturb is on. Never applies to auto-DND while Midgard's capture
+# app is recording the screen. Other screen recorders and screen sharing
+# are not detected, so a critical toast shows in them.
 critical-bypasses-dnd = true
 
 # [notifications.apps] is reserved for per-app rules and is ignored for now.
