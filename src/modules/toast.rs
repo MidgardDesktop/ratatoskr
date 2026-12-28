@@ -208,7 +208,7 @@ pub fn slide_offset(theme: &Theme, elapsed: Duration) -> f32 {
 /// Rounded up to a whole pixel. Text size times line height is the only
 /// fraction in a surface's height: the rest is whole-pixel layout sizes. A
 /// surface is a whole number of pixels, so a fraction here can leave it
-/// shorter than its content, which makes the centre show a scrollbar.
+/// shorter than its content, which squeezes the last card.
 fn text_block_height(theme: &Theme) -> f32 {
     let size = |role| theme.typography.role(role).size;
     let header = size(TypeRole::BodyStrong).max(size(TypeRole::Meta));

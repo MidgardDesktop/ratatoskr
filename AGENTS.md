@@ -259,6 +259,10 @@ session. Surfaces do draw on one (confirmed by Jordan, 2026-12-25).
   - `Centre`: exists only while open, `KeyboardInteractivity::OnDemand`,
     closes on Escape and focus loss, height hugs content via a pure
     `centre_height(theme, &model)` clamped to `output_height − 98`.
+    The history list is in a `scrollable` only when the content is taller than
+    that clamp. Never decide it from laid-out sizes: at a fractional output
+    scale the viewport can be a little smaller than the surface, and iced
+    shows a scrollbar on any excess.
     That clamp is **measured, never assumed** (Stage 7): `iced_layershell`
     0.19 exposes no output geometry, so the first open of each process
     spawns the centre in `CentreMode::Measure` — anchored Top|Bottom|Right,
