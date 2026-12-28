@@ -9,6 +9,7 @@ history of the `saola-theme` pin, whose gaps are all closed.
 | Date | Gap | Local workaround |
 |---|---|---|
 | 2026-12-25 | No public helper applies `motifs.label_case` to a label without `widget::section_label`'s own padding, which does not fit a bar row. | `modules/centre.rs::header_row` picks the written or the upper-case title from `theme.motifs.label_case`. |
+| 2026-12-28 | `style::notification::life_rule` does not fit a card with round corners: it draws a full-width strip and always paints its track. An iced container clips to a rectangle, so in Classic the strip shows outside the bottom corners, and the track leaves a pale line where the time has run out. Wanted: the style guide's answer for the life rule on a rounded card, and a helper that carries it. | `modules/toast.rs::life_rule` pads the rule by `geometry.radius.card` on each side and, when that radius is not zero, makes the helper's track transparent. |
 
 # Upstream saola-theme debt (history)
 
