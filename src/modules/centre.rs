@@ -187,6 +187,17 @@ pub fn surface_height(theme: &Theme, groups: &[Group<'_>], max_height: Option<u3
     }
 }
 
+/// Whether the list has to scroll: only when the screen limits the centre to
+/// less than its content.
+///
+/// This is decided here, from the model, and not by comparing the laid-out
+/// sizes. At a fractional output scale the viewport can be a little smaller
+/// than the surface (870 px at 1.2 is laid out as 869.99994), and iced's
+/// `scrollable` shows its bar on any excess at all.
+fn overflows(theme: &Theme, groups: &[Group<'_>], max_height: Option<u32>) -> bool {
+    max_height.is_some_and(|max| centre_height(theme, groups) > max as f32)
+}
+
 // ---------------------------------------------------------------------
 // The module: state, messages, update, view, subscription.
 // ---------------------------------------------------------------------
@@ -370,8 +381,9 @@ impl Centre {
         }
     }
 
-    /// §8's centre: a title-and-DND row, the grouped history in a
-    /// `scrollable`, and a clear-all row.
+    /// §8's centre: a title-and-DND row, the grouped history, and a clear-all
+    /// row. The history is in a `scrollable` when it is taller than
+    /// `max_height` allows (see [`surface_height`]).
     ///
     /// # Why the horizontal insets are not all the same (teaching note)
     ///
@@ -390,6 +402,7 @@ impl Centre {
         theme: &Theme,
         store: &'a Store,
         dnd_manual: bool,
+        max_height: Option<u32>,
     ) -> Element<'a, Message> {
         let groups = group_history(store);
 
@@ -414,15 +427,18 @@ impl Centre {
             for group in &groups {
                 list = list.push(group_block(theme, group));
             }
-            // The scrollable is what turns the clamp into scrolling rather
-            // than clipping: it is `Fill`, so it takes whatever height is
-            // left after the two fixed rows — the whole hug height when the
-            // centre fits, and the clamped remainder when it does not.
-            stack = stack.push(
+            // Both are `Fill`, so the list takes the height left after the
+            // two fixed rows. The scrollable is what turns the clamp into
+            // scrolling rather than clipping.
+            let list: Element<'a, Message> = if overflows(theme, &groups, max_height) {
                 scrollable(list)
                     .height(Length::Fill)
-                    .style(midgard::style::scrollable::rest(theme, Chrome::Shell)),
-            );
+                    .style(midgard::style::scrollable::rest(theme, Chrome::Shell))
+                    .into()
+            } else {
+                container(list).height(Length::Fill).into()
+            };
+            stack = stack.push(list);
             stack = stack.push(clear_all_row(theme));
         }
 
@@ -813,6 +829,43 @@ mod tests {
         );
     }
 
+    /// A surface shorter than its content squeezes the last card. Text sizes
+    /// and line heights come from the theme and can give card heights a
+    /// fraction, and the surface is a whole number of pixels, so the content
+    /// must be whole too.
+    #[test]
+    fn the_surface_is_never_shorter_than_its_content() {
+        use midgard::theme::Mode;
+
+        let apps = ["a", "b", "c", "d", "e", "f"];
+        for base in [Theme::index(Mode::Light), Theme::classic(Mode::Light)] {
+            // The shipped text first, then what a theme file can change.
+            for (line_height, scale) in [(None, 1.0), (Some(1.2), 2.0), (Some(1.6), 1.0)] {
+                let mut theme = base.clone();
+                if let Some(line_height) = line_height {
+                    theme.typography.line_height = line_height;
+                }
+                theme.typography.roles.body_strong.size *= scale;
+                theme.typography.roles.meta.size *= scale;
+                theme.typography.roles.secondary.size *= scale;
+
+                for count in 1..=apps.len() {
+                    let entries: Vec<(u32, &str)> =
+                        (1..).zip(apps.iter().copied()).take(count).collect();
+                    let store = store_with(&entries);
+                    let groups = group_history(&store);
+                    let content = centre_height(&theme, &groups);
+                    let surface = surface_height(&theme, &groups, None);
+
+                    assert_eq!(
+                        surface as f32, content,
+                        "{count} groups, line height {line_height:?}, text x{scale}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_clamp_taller_than_the_content_leaves_the_hug_height_alone() {
         let theme = theme();
@@ -839,6 +892,18 @@ mod tests {
             "forty groups must overflow a 1080p screen, or this test proves nothing"
         );
         assert_eq!(surface_height(&theme, &groups, Some(clamp)), clamp);
+    }
+
+    #[test]
+    fn the_list_scrolls_only_when_the_clamp_is_below_the_content() {
+        let theme = theme();
+        let store = store_with(&[(1, "slack")]);
+        let groups = group_history(&store);
+        let hug = surface_height(&theme, &groups, None);
+
+        assert!(!overflows(&theme, &groups, None));
+        assert!(!overflows(&theme, &groups, Some(hug)));
+        assert!(overflows(&theme, &groups, Some(hug - 1)));
     }
 
     #[test]

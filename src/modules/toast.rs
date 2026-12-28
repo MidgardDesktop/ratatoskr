@@ -204,13 +204,19 @@ pub fn slide_offset(theme: &Theme, elapsed: Duration) -> f32 {
 /// The height of a card's text: the header line (title and application name)
 /// over [`BODY_LINES`] lines of body. [`card_height`] budgets it and
 /// [`card_view`] clips to it.
+///
+/// Rounded up to a whole pixel. Text size times line height is the only
+/// fraction in a surface's height: the rest is whole-pixel layout sizes. A
+/// surface is a whole number of pixels, so a fraction here can leave it
+/// shorter than its content, which squeezes the last card.
 fn text_block_height(theme: &Theme) -> f32 {
     let size = |role| theme.typography.role(role).size;
     let header = size(TypeRole::BodyStrong).max(size(TypeRole::Meta));
     let line_height = theme.typography.line_height;
-    header * line_height
+    (header * line_height
         + theme.sizes.gap_tight
-        + size(TypeRole::Secondary) * line_height * BODY_LINES
+        + size(TypeRole::Secondary) * line_height * BODY_LINES)
+        .ceil()
 }
 
 /// One card's declared height, in logical pixels: the icon tile (or the text

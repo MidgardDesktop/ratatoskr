@@ -1011,10 +1011,14 @@ impl Daemon {
                 ) {
                     return Space::new().into();
                 }
+                let max_height = match self.centre_clamp {
+                    CentreClamp::Measured(max) => Some(max),
+                    CentreClamp::Unknown | CentreClamp::Unavailable => None,
+                };
                 padded(
                     self.surface_geometry(id),
                     self.centre
-                        .view(&self.theme, &self.store, self.dnd_manual)
+                        .view(&self.theme, &self.store, self.dnd_manual, max_height)
                         .map(Message::Centre),
                 )
             }
@@ -1782,7 +1786,13 @@ mod tests {
     use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
 
+    use iced::advanced::Layout;
+    use iced::advanced::layout::Limits;
+    use iced::advanced::renderer::Headless;
+    use iced::advanced::widget::{self, Operation, Tree, operation};
     use iced::futures::executor::block_on;
+    use iced::widget::operation::RelativeOffset;
+    use iced::{Rectangle, Size, Vector};
 
     use midgard::theme::{INDEX_TOML, Mode, ResolveOptions, ThemeFile};
 
@@ -1862,6 +1872,153 @@ mod tests {
         daemon.centre.set_open(true);
         let _ = daemon.sync_centre_surface();
         daemon
+    }
+
+    // ------------------------------------------------------------------
+    // The centre's scrollbar, laid out as `iced_layershell` lays it out
+    // ------------------------------------------------------------------
+
+    /// What the centre's scrollable measured, if the centre built one.
+    #[derive(Debug, Clone, Copy)]
+    struct Scroll {
+        /// Height of the area the list is shown in.
+        shown: f32,
+        /// Height of the list.
+        content: f32,
+        /// How far down the list is scrolled.
+        offset: f32,
+    }
+
+    /// Finds the scrollable and, with `to_end`, scrolls it to its end.
+    struct FindScroll {
+        to_end: bool,
+        found: Option<Scroll>,
+    }
+
+    impl Operation for FindScroll {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+
+        fn scrollable(
+            &mut self,
+            _id: Option<&widget::Id>,
+            bounds: Rectangle,
+            content_bounds: Rectangle,
+            translation: Vector,
+            state: &mut dyn operation::Scrollable,
+        ) {
+            if self.to_end {
+                state.snap_to(RelativeOffset::END.into());
+            }
+            self.found = Some(Scroll {
+                shown: bounds.height,
+                content: content_bounds.height,
+                offset: translation.y,
+            });
+        }
+    }
+
+    /// Lays out the mapped centre surface at an output scale and scrolls its
+    /// list to the end.
+    ///
+    /// The viewport is the one `iced_layershell` 0.19 computes (see its
+    /// `multi_window/state.rs`): whole physical pixels, rounded up, divided
+    /// by the scale as an `f32`. It is not always the surface's own size:
+    /// 870 px at 1.2 gives 869.99994.
+    fn lay_out_centre(daemon: &Daemon, scale: f64) -> Option<Scroll> {
+        let surface = daemon.centre_surface.expect("the centre is mapped");
+        let CentreMode::Hug(geometry) = surface.mode else {
+            panic!("the clamp is known, so the centre hugs");
+        };
+        let (width, height) = geometry.size();
+        let viewport =
+            |length: u32| (f64::from(length) * scale).ceil() as u32 as f32 / scale as f32;
+        let size = Size::new(viewport(width), viewport(height));
+
+        // The software renderer, so that the test needs no GPU.
+        let renderer = block_on(<iced::Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("a software renderer");
+
+        let mut view = daemon.view(surface.id);
+        let mut tree = Tree::new(view.as_widget());
+        let node =
+            view.as_widget_mut()
+                .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));
+
+        let mut find = FindScroll {
+            to_end: true,
+            found: None,
+        };
+        view.as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut find);
+        // A second pass reads where the scroll ended up.
+        find.to_end = false;
+        view.as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut find);
+        find.found
+    }
+
+    /// The scales compositors commonly offer. All are whole 120ths, the
+    /// steps the Wayland fractional-scale protocol can express.
+    const SCALES: [f64; 9] = [1.0, 1.1, 1.2, 1.25, 160.0 / 120.0, 1.5, 1.6, 1.75, 2.0];
+
+    const APPS: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+
+    fn centre_daemon_with_apps(theme: Theme, clamp: u32, apps: usize) -> Daemon {
+        let mut daemon = open_centre_daemon();
+        daemon.theme = Arc::new(theme);
+        daemon.centre_clamp = CentreClamp::Measured(clamp);
+        for (id, app) in (1..).zip(APPS).take(apps) {
+            let _ = daemon.on_notify(notify_request(id, app));
+        }
+        daemon
+    }
+
+    #[test]
+    fn a_centre_that_fits_shows_no_scrollbar_at_any_scale() {
+        for theme in [Theme::index(Mode::Light), Theme::classic(Mode::Light)] {
+            for apps in 1..=APPS.len() {
+                let daemon = centre_daemon_with_apps(theme.clone(), 4000, apps);
+                for scale in SCALES {
+                    if let Some(scroll) = lay_out_centre(&daemon, scale) {
+                        assert!(
+                            scroll.content <= scroll.shown,
+                            "{apps} groups at scale {scale}: {scroll:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_centre_that_does_not_fit_scrolls_to_its_last_entry_at_any_scale() {
+        for theme in [Theme::index(Mode::Light), Theme::classic(Mode::Light)] {
+            let daemon = centre_daemon_with_apps(theme.clone(), 600, APPS.len());
+            let groups = modules::centre::group_history(&daemon.store);
+            let list: f32 = groups
+                .iter()
+                .map(|group| modules::centre::group_height(&theme, group))
+                .sum::<f32>()
+                + (groups.len() - 1) as f32 * theme.sizes.notification_centre_group_gap;
+
+            for scale in SCALES {
+                let scroll = lay_out_centre(&daemon, scale).expect("a scrollable");
+
+                assert_eq!(scroll.content, list, "every entry is in the list");
+                assert!(scroll.content > scroll.shown, "scale {scale}: {scroll:?}");
+                // iced scrolls by whole pixels.
+                assert!(
+                    (scroll.offset - (scroll.content - scroll.shown)).abs() <= 0.5,
+                    "scale {scale}: the end of the list is not reachable: {scroll:?}"
+                );
+            }
+        }
     }
 
     fn notify_request(id: u32, app_name: &str) -> NotifyRequest {
