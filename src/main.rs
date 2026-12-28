@@ -2604,6 +2604,11 @@ mod tests {
 
     /// Everything logged at WARN or above while `run` runs on this thread.
     pub(crate) fn warnings_logged_by(run: impl FnOnce()) -> String {
+        logged_by(tracing::Level::WARN, run)
+    }
+
+    /// Everything logged at `level` or above while `run` runs on this thread.
+    pub(crate) fn logged_by(level: tracing::Level, run: impl FnOnce()) -> String {
         #[derive(Clone, Default)]
         struct Log(Arc<Mutex<Vec<u8>>>);
 
@@ -2623,12 +2628,31 @@ mod tests {
         let log = Log::default();
         let writer = log.clone();
         let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
+            .with_max_level(level)
+            .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
         tracing::subscriber::with_default(subscriber, run);
         let bytes = log.0.lock().map(|log| log.clone()).unwrap_or_default();
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[test]
+    fn showing_a_notification_logs_neither_title_nor_body() {
+        let mut daemon = boot_daemon();
+        let request = NotifyRequest {
+            summary: "the-title-is-4711".to_string(),
+            body: "the-body-is-4712".to_string(),
+            ..notify_request(1, "mail")
+        };
+
+        let log = logged_by(tracing::Level::TRACE, || {
+            let _ = daemon.update(Message::Notify(request));
+            let _ = daemon.update(Message::Dismiss(1));
+        });
+
+        assert!(log.contains("notification stored"), "the premise: {log}");
+        assert!(!log.contains("4711") && !log.contains("4712"), "{log}");
     }
 
     #[test]
