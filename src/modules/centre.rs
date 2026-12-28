@@ -813,6 +813,46 @@ mod tests {
         );
     }
 
+    /// A surface shorter than its content, even by a fraction of a pixel,
+    /// shows a scrollbar although everything fits. Text sizes and line
+    /// heights come from the theme and can give card heights a fraction, and
+    /// the surface is a whole number of pixels.
+    ///
+    /// The content must also be whole: two sums of the same fractions in a
+    /// different order (here and in iced's layout) can differ in the last bit.
+    #[test]
+    fn the_surface_is_never_shorter_than_its_content() {
+        use midgard::theme::Mode;
+
+        let apps = ["a", "b", "c", "d", "e", "f"];
+        for base in [Theme::index(Mode::Light), Theme::classic(Mode::Light)] {
+            // The shipped text first, then what a theme file can change.
+            for (line_height, scale) in [(None, 1.0), (Some(1.2), 2.0), (Some(1.6), 1.0)] {
+                let mut theme = base.clone();
+                if let Some(line_height) = line_height {
+                    theme.typography.line_height = line_height;
+                }
+                theme.typography.roles.body_strong.size *= scale;
+                theme.typography.roles.meta.size *= scale;
+                theme.typography.roles.secondary.size *= scale;
+
+                for count in 1..=apps.len() {
+                    let entries: Vec<(u32, &str)> =
+                        (1..).zip(apps.iter().copied()).take(count).collect();
+                    let store = store_with(&entries);
+                    let groups = group_history(&store);
+                    let content = centre_height(&theme, &groups);
+                    let surface = surface_height(&theme, &groups, None);
+
+                    assert_eq!(
+                        surface as f32, content,
+                        "{count} groups, line height {line_height:?}, text x{scale}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_clamp_taller_than_the_content_leaves_the_hug_height_alone() {
         let theme = theme();
