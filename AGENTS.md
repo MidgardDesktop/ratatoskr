@@ -253,14 +253,16 @@ session. Surfaces do draw on one (confirmed by Jordan, 2026-12-25).
   the screen watcher (`src/outputs.rs`) are plain threads without a runtime.
 - **Two surface roles**, both `Layer::Overlay`, exclusive zone 0, anchored
   Top|Right:
-  - `Toasts`: exists only while the stack is non-empty and the centre is
-    closed, `KeyboardInteractivity::None`, respawn-to-resize on count change
-    (capture's `sync_toast_surface` pattern). Both surfaces share a corner,
-    so an open centre unmaps the toasts. The stack is untouched: clocks keep
+  - `Toasts`: exists only while the stack is non-empty, the centre is closed
+    and no recording runs, `KeyboardInteractivity::None`, respawn-to-resize
+    on count change (capture's `sync_toast_surface` pattern). Both surfaces
+    share a corner, so an open centre unmaps the toasts; a recording unmaps
+    them so that they are not recorded. The stack is untouched: clocks keep
     running, expiry still sends `NotificationClosed(id, 1)`, and what is left
-    is shown when the centre closes. Every path that opens or closes the
-    centre must call `sync_toast_surface`. Unmapping sends no hover-leave, so
-    that function also releases a hovered card.
+    is shown when neither reason holds. Every path that opens or closes the
+    centre, or starts or ends a recording, must call `sync_toast_surface`.
+    Unmapping sends no hover-leave, so that function also releases a hovered
+    card.
   - `Centre`: exists only while open, `KeyboardInteractivity::OnDemand`,
     closes on Escape, focus loss and when the compositor closes it, height hugs content via a pure
     `centre_height(theme, &model)` clamped to `output_height − 98`.
@@ -343,7 +345,10 @@ session. Surfaces do draw on one (confirmed by Jordan, 2026-12-25).
   without Jordan's sign-off.
 - **DND policy**: `effective_dnd = manual || recording`. Critical urgency
   bypasses manual DND (config-gated) but NEVER recording auto-DND — no
-  toast is ever burned into a screencast. Suppressed notifications still
+  toast is ever burned into a screencast. Toasts already on screen are
+  unmapped when a recording starts (see `Toasts` above). `RecordingStarted`
+  arrives only after the capture app has encoded its first frame, so the
+  first frames can still hold a toast. Suppressed notifications still
   land in history. `recording` turns on for `RecordingStarted` and off for
   **either** `RecordingFinished` or `Error` (a failed recording emits one or
   the other, never both — `modules::capture_bridge`'s module doc comment),
