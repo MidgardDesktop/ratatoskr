@@ -139,9 +139,15 @@ is Index.
 
 Toasts are hidden while the notification centre is open, because both use the
 same corner of the screen. The centre lists the notifications in the
-meantime. A toast's countdown keeps running while it is hidden. When the
-centre closes, the toasts that are left are shown again. An urgent toast
-stays until you dismiss it, unless newer toasts take its place in the stack.
+meantime. Toasts are also hidden while Midgard's capture app records the
+screen, so that they are not in the recording. The capture app reports a
+recording only after it has started, so the first frames can still show a
+toast.
+
+A toast's countdown keeps running while it is hidden. When the centre is
+closed and no recording runs, the toasts that are left are shown again. An
+urgent toast stays until you dismiss it, unless newer toasts take its place
+in the stack.
 
 ## Configuring
 

@@ -216,7 +216,8 @@ enum SurfaceRole {
     /// The toast stack (`modules::toast`). Mapped by
     /// [`Daemon::sync_toast_surface`] on the first card, resized by
     /// unmap-then-respawn whenever the stack's declared height changes, and
-    /// unmapped once the last card leaves or while the centre is open.
+    /// unmapped once the last card leaves, while the centre is open or while
+    /// the screen is recorded.
     Toasts,
     /// The notification centre (`modules::centre`). Mapped by
     /// [`Daemon::sync_centre_surface`] while [`modules::centre::Centre`] says
@@ -414,7 +415,8 @@ struct Daemon {
     /// not change on its own. See [`Daemon::sync_toast_surface`].
     toast_geometry: Option<surface::Geometry>,
     /// The compositor closed the toast surface, so none is mapped until the
-    /// next notification, the centre opening or a screen being removed.
+    /// next notification, the centre opening, a recording or a screen being
+    /// removed.
     /// Without this the stack's animation tick would ask again at once, and
     /// with no screen left every new surface is closed too.
     toast_surface_refused: bool,
@@ -847,7 +849,8 @@ impl Daemon {
     /// Stage 8's ordering guarantee ("the recording-finished toast shows
     /// after DND lifts"). See `modules::capture_bridge`'s module doc
     /// comment for why `Error` folds into the same "recording ended"
-    /// transition as `RecordingFinished`.
+    /// transition as `RecordingFinished`. Every arm that changes the
+    /// recording state also syncs the toast surface.
     fn on_capture_bridge(&mut self, event: modules::capture_bridge::Message) -> Task<Message> {
         use modules::capture_bridge::Message as CaptureEvent;
 
@@ -855,7 +858,7 @@ impl Daemon {
             CaptureEvent::RecordingStarted { kind } => {
                 let state = self.recording.on_started();
                 self.set_recording(state, Some(&kind));
-                self.sync_control_state()
+                Task::batch([self.sync_toast_surface(), self.sync_control_state()])
             }
             CaptureEvent::RecordingFinished { path } => {
                 let state = self.recording.on_finished();
@@ -882,15 +885,18 @@ impl Daemon {
                          recording was active — the auto-DND leak guard cleared it"
                     );
                 }
-                self.sync_control_state()
+                Task::batch([self.sync_toast_surface(), self.sync_control_state()])
             }
         }
     }
 
     /// The one place [`Self::recording`]/[`Self::recording_dnd`] are
-    /// written. `kind` is `Some` only for a `RecordingStarted` transition
-    /// (purely for the log line below; nothing branches on it) and `None`
-    /// for every other caller. A no-op (no log line) when the transition
+    /// written. The caller then syncs the toast surface, itself or through
+    /// [`Self::push_capture_toast`].
+    ///
+    /// `kind` is `Some` only for a `RecordingStarted` transition (purely for
+    /// the log line below; nothing branches on it) and `None` for every other
+    /// caller. A no-op (no log line) when the transition
     /// doesn't actually change whether auto-DND is active — `on_finished`/
     /// `on_vanished` are both idempotent by design (see
     /// `modules::capture_bridge::RecordingState`'s doc comment), and a
@@ -1146,20 +1152,22 @@ impl Daemon {
     /// Keyed on *height* rather than card count because Stage 6's action
     /// pills make two stacks of the same length different heights.
     ///
-    /// # Nothing is shown while the centre is open
+    /// # Nothing is shown while the centre is open or the screen is recorded
     ///
     /// Both surfaces sit in the same corner of the same layer, so a toast
-    /// would show around the centre's rounded corners. The surface is
-    /// unmapped and the stack is left alone: no card is dismissed, the clocks
-    /// keep running, and what is still there when the centre closes is shown
-    /// again. Every path that opens or closes the centre has to call this.
+    /// would show around the centre's rounded corners. A toast on screen
+    /// during a recording would be in the recording. In both cases the
+    /// surface is unmapped and the stack is left alone: no card is dismissed,
+    /// the clocks keep running, and what is still there afterwards is shown
+    /// again. Every path that opens or closes the centre, or starts or ends a
+    /// recording, has to call this.
     fn sync_toast_surface(&mut self) -> Task<Message> {
-        let needed = if self.centre.is_open() {
+        let needed = if self.centre.is_open() || self.recording_dnd {
             // An unmapped surface sends no `Unhovered`, so without this a
             // hovered card would stay paused for good.
             self.toasts.release_hover(&mut self.store, Instant::now());
-            // Closing the centre shows the stack again, whatever happened to
-            // the surface before.
+            // The stack is shown again afterwards, whatever happened to the
+            // surface before.
             self.toast_surface_refused = false;
             None
         } else if self.toast_surface_refused {
@@ -3251,6 +3259,10 @@ mod tests {
 
         let _ = daemon.update(Message::CloseCentre);
         assert_eq!(toast_ids(&daemon), vec![1]);
+        assert_no_toast_surface(&daemon);
+
+        capture(&mut daemon, Capture::CaptureVanished);
+        assert_eq!(toast_ids(&daemon), vec![1]);
         assert_toast_surface_restored(&mut daemon);
     }
 
@@ -3283,6 +3295,139 @@ mod tests {
 
         let _ = daemon.update(Message::CloseCentre);
         assert_toast_surface_restored(&mut daemon);
+    }
+
+    // ------------------------------------------------------------------
+    // Toasts while the screen is recorded
+    // ------------------------------------------------------------------
+
+    use modules::capture_bridge::Message as Capture;
+
+    fn capture(daemon: &mut Daemon, event: Capture) {
+        let _ = daemon.update(Message::CaptureBridge(event));
+    }
+
+    fn start_recording(daemon: &mut Daemon) {
+        let kind = "fullscreen".to_string();
+        capture(daemon, Capture::RecordingStarted { kind });
+    }
+
+    /// Every event that ends a recording.
+    fn recording_ends() -> [Capture; 3] {
+        let path = "/tmp/clip.mp4".to_string();
+        let message = "the disk is full".to_string();
+        [
+            Capture::RecordingFinished { path },
+            Capture::Error { message },
+            Capture::CaptureVanished,
+        ]
+    }
+
+    #[test]
+    fn a_recording_start_unmaps_the_toast_and_dismisses_nothing() {
+        let mut daemon = daemon_with_urgent_toast();
+
+        start_recording(&mut daemon);
+        // The stack's animation tick must not bring it back.
+        let _ = daemon.update(Message::Toast(modules::toast::Message::Tick));
+
+        assert_no_toast_surface(&daemon);
+        assert_eq!(toast_ids(&daemon), vec![1]);
+        assert_eq!(daemon.store.history().len(), 1);
+    }
+
+    #[test]
+    fn every_end_of_a_recording_brings_the_urgent_toast_back_once() {
+        for end in recording_ends() {
+            // The capture app's own toast joins the stack; a vanished app
+            // sends none.
+            let cards = if matches!(end, Capture::CaptureVanished) {
+                1
+            } else {
+                2
+            };
+            let mut daemon = daemon_with_urgent_toast();
+            start_recording(&mut daemon);
+
+            capture(&mut daemon, end);
+
+            assert_eq!(toast_ids(&daemon).len(), cards);
+            assert_eq!(toast_ids(&daemon)[0], 1);
+            assert_eq!(
+                toast_height(&daemon),
+                modules::toast::stack_height(&daemon.theme, daemon.store.toasts())
+            );
+            assert_toast_surface_restored(&mut daemon);
+        }
+    }
+
+    #[test]
+    fn a_countdown_keeps_running_while_the_screen_is_recorded() {
+        let mut daemon = daemon_with_urgent_toast();
+        let _ = daemon.update(Message::Notify(notify_request(2, "slack")));
+        start_recording(&mut daemon);
+
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(daemon.store.expire_toasts(later, &daemon.limits), vec![2]);
+
+        capture(&mut daemon, Capture::CaptureVanished);
+        assert_eq!(toast_ids(&daemon), vec![1], "only the urgent one is left");
+        assert_toast_surface_restored(&mut daemon);
+    }
+
+    /// The surface goes away under the pointer, so no `Unhovered` follows.
+    #[test]
+    fn a_recording_start_releases_a_hovered_toast() {
+        let mut daemon = boot_daemon();
+        let _ = daemon.update(Message::Notify(notify_request(1, "slack")));
+        let _ = daemon.update(Message::Toast(modules::toast::Message::Hovered(1)));
+
+        start_recording(&mut daemon);
+
+        assert_eq!(daemon.toasts.hovered(), None);
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(daemon.store.expire_toasts(later, &daemon.limits), vec![1]);
+    }
+
+    #[test]
+    fn nothing_maps_a_toast_while_the_screen_is_recorded() {
+        let mut daemon = daemon_with_urgent_toast();
+        start_recording(&mut daemon);
+
+        let _ = daemon.on_theme_changed(Arc::new(larger_text_theme()));
+        assert_no_toast_surface(&daemon);
+        let _ = daemon.update(Message::OutputRemoved);
+        assert_no_toast_surface(&daemon);
+        let _ = daemon.update(Message::Notify(urgent_request(2, "mail")));
+        assert_no_toast_surface(&daemon);
+    }
+
+    #[test]
+    fn closing_the_centre_during_a_recording_keeps_the_toast_away() {
+        let mut daemon = daemon_with_urgent_toast();
+        let _ = daemon.update(Message::OpenCentre);
+        start_recording(&mut daemon);
+
+        let _ = daemon.update(Message::CloseCentre);
+        assert_no_toast_surface(&daemon);
+
+        capture(&mut daemon, Capture::CaptureVanished);
+        assert_toast_surface_restored(&mut daemon);
+    }
+
+    #[test]
+    fn a_recording_that_ends_under_an_open_centre_keeps_the_toast_away() {
+        for end in recording_ends() {
+            let mut daemon = daemon_with_urgent_toast();
+            start_recording(&mut daemon);
+            let _ = daemon.update(Message::OpenCentre);
+
+            capture(&mut daemon, end);
+            assert_no_toast_surface(&daemon);
+
+            let _ = daemon.update(Message::CloseCentre);
+            assert_toast_surface_restored(&mut daemon);
+        }
     }
 
     // ------------------------------------------------------------------
