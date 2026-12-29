@@ -270,6 +270,11 @@ session. Surfaces do draw on one (confirmed by Jordan, 2026-12-25).
     Unmapping or respawning sends no hover-leave, so that function also
     releases a hovered card. A card still under the pointer is paused again by
     the new surface's hover-enter.
+  - **A hover pauses the countdown, not the card's arrival**
+    (`Store::pause_toast`): the entrance plays on, a card that was fading out
+    comes back in full, and a card replaced while paused stands arrived, with
+    no second entrance. A same-app notification takes over the card under a
+    new id, so `Daemon::on_notify` moves the hover to that id.
   - `Centre`: exists only while open, `KeyboardInteractivity::OnDemand`,
     closes on Escape, focus loss and when the compositor closes it, height hugs content via a pure
     `centre_height(theme, &model)` clamped to `output_height − 98`.

@@ -100,12 +100,21 @@ pub struct Limits {
     /// bracket", which is what every expiry test written before Stage 5
     /// assumes.
     pub toast_envelope_ms: u32,
+    /// `motion.toast_in`, in milliseconds: the part of the envelope before
+    /// the card has arrived. A pause does not stop it.
+    pub toast_entrance_ms: u32,
     /// `BEHAVIOUR.toast_max_stack` — at most this many
     /// toasts on screen at once; the next push evicts the oldest.
     pub toast_max_stack: usize,
     /// `NotificationsConfig::history_cap` — oldest history entries are
     /// dropped once this many are held.
     pub history_cap: usize,
+}
+
+impl Limits {
+    fn toast_entrance(&self) -> Duration {
+        Duration::from_millis(u64::from(self.toast_entrance_ms))
+    }
 }
 
 /// History holds nothing older than this.
@@ -736,64 +745,70 @@ pub fn visible_policy(policy: ExpiryPolicy, envelope: Duration) -> ExpiryPolicy 
     }
 }
 
-/// A pausable stopwatch: "frozen total from every previous running
-/// interval" (`elapsed_at_last_change`) plus "when the current interval
-/// started, if it's running" (`resumed_at`). Lifted from
-/// `saola-capture::modules::toast::Toast`'s own identically-shaped private
-/// fields (that module's doc comment has the full rationale for this exact
-/// shape over a plain "time remaining" countdown) — the toast surface's
-/// hover-pause behavior (style guide §6: "Hover pauses the card and the
-/// rule") needs a clock that can stop and later
-/// resume without losing the time it already spent running, and a countdown
-/// timer that's simply overwritten on pause/resume can't represent that
-/// without its own extra bookkeeping.
+/// A pausable stopwatch: the time banked from earlier running intervals
+/// (`banked`) plus the interval that started at `resumed_at`. A pause
+/// (`stop_at`) is a point that the stopwatch does not go past, not a switch
+/// that stops it at once: a popup under the pointer must first finish
+/// arriving (style guide §6: "Hover pauses the card and the rule", which
+/// is its life and its countdown).
 ///
 /// Every method takes `now: Instant` as a parameter — this struct never
 /// reads the clock itself, same rule as the rest of this file.
 #[derive(Debug, Clone, Copy)]
 pub struct Stopwatch {
-    elapsed_at_last_change: Duration,
-    resumed_at: Option<Instant>,
+    banked: Duration,
+    resumed_at: Instant,
+    stop_at: Option<Duration>,
 }
 
 impl Stopwatch {
     /// A fresh stopwatch, already running as of `now`.
     pub fn started(now: Instant) -> Self {
         Self {
-            elapsed_at_last_change: Duration::ZERO,
-            resumed_at: Some(now),
+            banked: Duration::ZERO,
+            resumed_at: now,
+            stop_at: None,
         }
     }
 
-    /// Total time this stopwatch has spent running, as of `now`: the frozen
-    /// total from every previous interval, plus however long the current
-    /// interval (if any) has run.
+    /// Total time this stopwatch has counted, as of `now`.
     pub fn elapsed(&self, now: Instant) -> Duration {
-        match self.resumed_at {
-            Some(started) => self.elapsed_at_last_change + now.saturating_duration_since(started),
-            None => self.elapsed_at_last_change,
-        }
+        let running = self.banked + now.saturating_duration_since(self.resumed_at);
+        self.stop_at.map_or(running, |stop| running.min(stop))
     }
 
-    /// Freezes the current interval's time into the running total and stops
-    /// the clock. A no-op if already paused.
-    pub fn pause(&mut self, now: Instant) {
-        if let Some(started) = self.resumed_at.take() {
-            self.elapsed_at_last_change += now.saturating_duration_since(started);
-        }
+    /// Pauses within `from..=to`: a stopwatch that has not reached `from`
+    /// runs on up to it, and one that is past `to` steps back to it. Pausing
+    /// again with the same bounds changes nothing.
+    pub fn pause(&mut self, now: Instant, from: Duration, to: Duration) {
+        // Not `clamp`, which panics if the bounds are the wrong way round.
+        self.stop_at = Some(self.elapsed(now).min(to).max(from));
     }
 
-    /// Starts a new interval from `now`. A no-op if already running.
+    /// Runs on from where [`Self::elapsed`] stands. A no-op if not paused.
     pub fn resume(&mut self, now: Instant) {
-        if self.resumed_at.is_none() {
-            self.resumed_at = Some(now);
+        if self.is_paused() {
+            self.banked = self.elapsed(now);
+            self.resumed_at = now;
+            self.stop_at = None;
         }
     }
 
-    /// Resets to a fresh, running-as-of-`now` stopwatch — used when a
-    /// replace resets a toast's clock (style guide §6).
-    pub fn reset(&mut self, now: Instant) {
+    pub fn is_paused(&self) -> bool {
+        self.stop_at.is_some()
+    }
+
+    /// Starts over for a replaced card (style guide §6). A running stopwatch
+    /// starts from zero. A paused one belongs to a card that the user is
+    /// pointing at, which must not leave and arrive again: it stands at
+    /// `arrived`, paused.
+    pub fn restart(&mut self, now: Instant, arrived: Duration) {
+        let paused = self.is_paused();
         *self = Self::started(now);
+        if paused {
+            self.banked = arrived;
+            self.stop_at = Some(arrived);
+        }
     }
 }
 
@@ -1049,14 +1064,14 @@ impl Store {
     ) -> NotifyEffect {
         if suppress_toast {
             if replaces_id != 0 {
-                self.replace_toast(&notification, replaces_id, now);
+                self.replace_toast(&notification, replaces_id, now, limits.toast_entrance());
             }
             self.upsert_history(notification, replaces_id, limits.history_cap);
             return NotifyEffect::SuppressedByDnd;
         }
 
         if replaces_id != 0 {
-            if !self.replace_toast(&notification, replaces_id, now) {
+            if !self.replace_toast(&notification, replaces_id, now, limits.toast_entrance()) {
                 self.push_toast(notification.clone(), limits.toast_max_stack, now);
             }
             self.upsert_history(notification, replaces_id, limits.history_cap);
@@ -1069,7 +1084,7 @@ impl Store {
             .find(|t| t.notification.app_name == notification.app_name)
         {
             toast.notification = notification.clone();
-            toast.stopwatch.reset(now);
+            toast.stopwatch.restart(now, limits.toast_entrance());
             self.upsert_history(notification, 0, limits.history_cap);
             return NotifyEffect::SameAppReplacedToast;
         }
@@ -1086,6 +1101,7 @@ impl Store {
         notification: &Notification,
         replaces_id: u32,
         now: Instant,
+        entrance: Duration,
     ) -> bool {
         let Some(toast) = self
             .toasts
@@ -1095,7 +1111,7 @@ impl Store {
             return false;
         };
         toast.notification = notification.clone();
-        toast.stopwatch.reset(now);
+        toast.stopwatch.restart(now, entrance);
         true
     }
 
@@ -1235,9 +1251,9 @@ impl Store {
     /// can emit `NotificationClosed(id, 1)` for each. History is untouched —
     /// expiry only ever affects the toast stack.
     ///
-    /// A **paused** toast (hovered — style guide §6) can never expire here,
-    /// with no branch of its own: [`Stopwatch::elapsed`] simply stops
-    /// advancing while paused, so the comparison below stops moving too.
+    /// A **paused** toast (hovered — style guide §6) never expires. Without
+    /// an exit animation a pause can stand exactly at the end of the life, so
+    /// its time alone does not say so.
     pub fn expire_toasts(&mut self, now: Instant, limits: &Limits) -> Vec<u32> {
         let envelope = Duration::from_millis(u64::from(limits.toast_envelope_ms));
         let mut expired = Vec::new();
@@ -1248,7 +1264,7 @@ impl Store {
                 limits.toast_idle_ms,
             );
             let life = visible_policy(policy, envelope);
-            if has_expired(life, toast.stopwatch.elapsed(now)) {
+            if !toast.stopwatch.is_paused() && has_expired(life, toast.stopwatch.elapsed(now)) {
                 expired.push(toast.notification.id);
                 false
             } else {
@@ -1258,11 +1274,23 @@ impl Store {
         expired
     }
 
-    /// Pauses one toast's stopwatch (hover-enter). A no-op if `id` isn't
+    /// Pauses one toast's countdown (hover-enter). Only the countdown: the
+    /// card still finishes its entrance, and one that is fading out comes
+    /// back in full, with its rest time used up. A no-op if `id` isn't
     /// currently on screen.
-    pub fn pause_toast(&mut self, id: u32, now: Instant) {
+    pub fn pause_toast(&mut self, id: u32, now: Instant, limits: &Limits) {
         if let Some(toast) = self.toasts.iter_mut().find(|t| t.notification.id == id) {
-            toast.stopwatch.pause(now);
+            let entrance = limits.toast_entrance();
+            let policy = expiry_policy(
+                toast.notification.expire_timeout,
+                toast.notification.urgency,
+                limits.toast_idle_ms,
+            );
+            let rested = match visible_policy(policy, entrance) {
+                ExpiryPolicy::After(end) => end,
+                ExpiryPolicy::Never => Duration::MAX,
+            };
+            toast.stopwatch.pause(now, entrance, rested);
         }
     }
 
@@ -1366,6 +1394,7 @@ mod tests {
             // about the *rest* span alone; the two tests that care about the
             // entrance/exit bracket set it explicitly.
             toast_envelope_ms: 0,
+            toast_entrance_ms: 0,
             toast_max_stack: 3,
             history_cap: 100,
         }
@@ -2084,7 +2113,7 @@ mod tests {
         let start = Instant::now();
         let mut sw = Stopwatch::started(start);
         let paused_at = start + Duration::from_secs(2);
-        sw.pause(paused_at);
+        sw.pause(paused_at, Duration::ZERO, Duration::MAX);
         // Time passes in the real world, but the stopwatch shouldn't move.
         assert_eq!(
             sw.elapsed(paused_at + Duration::from_secs(10)),
@@ -2096,7 +2125,11 @@ mod tests {
     fn stopwatch_resume_continues_from_frozen_total() {
         let start = Instant::now();
         let mut sw = Stopwatch::started(start);
-        sw.pause(start + Duration::from_secs(2));
+        sw.pause(
+            start + Duration::from_secs(2),
+            Duration::ZERO,
+            Duration::MAX,
+        );
         sw.resume(start + Duration::from_secs(5)); // 3s paused, doesn't count
         assert_eq!(
             sw.elapsed(start + Duration::from_secs(6)),
@@ -2108,8 +2141,16 @@ mod tests {
     fn stopwatch_double_pause_is_a_no_op() {
         let start = Instant::now();
         let mut sw = Stopwatch::started(start);
-        sw.pause(start + Duration::from_secs(2));
-        sw.pause(start + Duration::from_secs(100)); // already paused — must not extend the total
+        sw.pause(
+            start + Duration::from_secs(2),
+            Duration::ZERO,
+            Duration::MAX,
+        );
+        sw.pause(
+            start + Duration::from_secs(100),
+            Duration::ZERO,
+            Duration::MAX,
+        ); // already paused — must not extend the total
         assert_eq!(
             sw.elapsed(start + Duration::from_secs(200)),
             Duration::from_secs(2)
@@ -2128,11 +2169,11 @@ mod tests {
     }
 
     #[test]
-    fn stopwatch_reset_restarts_from_zero() {
+    fn stopwatch_restart_of_a_running_one_is_from_zero() {
         let start = Instant::now();
         let mut sw = Stopwatch::started(start);
         let later = start + Duration::from_secs(4);
-        sw.reset(later);
+        sw.restart(later, Duration::from_secs(1));
         assert_eq!(
             sw.elapsed(later + Duration::from_secs(1)),
             Duration::from_secs(1)
@@ -2718,7 +2759,7 @@ mod tests {
         store.notify(notification(2, "app-b"), 0, false, now, &limits);
 
         let paused_at = now + Duration::from_secs(1);
-        store.pause_toast(1, paused_at);
+        store.pause_toast(1, paused_at, &limits);
 
         let later = now + Duration::from_secs(10);
         let elapsed_1 = store

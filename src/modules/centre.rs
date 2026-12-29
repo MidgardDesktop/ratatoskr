@@ -616,6 +616,7 @@ mod tests {
             icon_tile: 36.0,
             toast_idle_ms: 5000,
             toast_envelope_ms: 0,
+            toast_entrance_ms: 0,
             toast_max_stack: 3,
             history_cap: 100,
         }
