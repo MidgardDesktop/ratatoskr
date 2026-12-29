@@ -258,6 +258,12 @@ once a minute until it works. If it stops before that, the change is lost. A
 notification you deleted is then still on disk, and is back in the centre at
 the next start.
 
+When the daemon is asked to stop (`systemctl --user stop`, logout, or Ctrl+C),
+it takes no more notifications, handles those it has accepted and writes the
+history to disk first. This takes 10 seconds at most. A second stop signal
+ends it at once. `kill -9`, a crash of the machine or a power cut can still
+lose the last changes.
+
 If the database cannot be used, the daemon logs one warning and keeps history
 in memory until it stops. A damaged database is moved to
 `state-damaged-1.db` (or the next free number) in the same folder, and a new

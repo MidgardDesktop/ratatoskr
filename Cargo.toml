@@ -216,7 +216,12 @@ futures = "0.3"
 # last. No direct need for `net`/`io-util`/etc. here (`zbus`'s own optional
 # `tokio` dependency already requests what it needs, and Cargo unifies every
 # request onto the one resolved `tokio` instance the whole tree shares).
+# `signal` added — 2026-12-28 (#57), to catch SIGTERM and SIGINT and save the
+# history before the process ends (`src/stop.rs`). Alternatives: `signal-hook`
+# (a second way to wait next to the runtime's own) and calling `libc` directly
+# (`unsafe` here). Its `signal-hook-registry` was already in the tree.
 tokio = { version = "1", default-features = false, features = [
+    "signal",
     "time",
     "rt-multi-thread",
     "macros",

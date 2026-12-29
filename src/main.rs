@@ -42,15 +42,17 @@ mod dbus;
 mod history;
 mod modules;
 mod outputs;
+mod stop;
 mod store;
 mod surface;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::future::Future;
 use std::io::Write;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use iced::futures::channel::{mpsc, oneshot};
 use iced::futures::{SinkExt, Stream, StreamExt};
@@ -527,6 +529,14 @@ impl Daemon {
                 // and it is why nothing in this crate calls
                 // `std::process::exit` from inside a stream any more (Stage
                 // 3's `dbus::run` did; it is gone).
+                iced::exit()
+            }
+
+            Message::Stop => {
+                self.save_history();
+                // Waits, for a limited time, until the history is on disk.
+                // Nothing else is left for this thread to do.
+                self.history = None;
                 iced::exit()
             }
 
@@ -1605,6 +1615,9 @@ fn limits_from(theme: &Theme, config: &config::NotificationsConfig) -> store::Li
 enum Message {
     /// The daemon should stop, and why.
     Shutdown(ShutdownReason),
+    /// SIGTERM or SIGINT. Sent by [`relay`] after every call that was
+    /// accepted, so those are all handled by now.
+    Stop,
     /// [`dbus_worker_stream`] is serving, and here is the connection it
     /// serves on plus the live control-state snapshot [`dbus::ControlService`]
     /// reads from — stored so `update` can emit signals (and property
@@ -1772,10 +1785,10 @@ impl ShutdownReason {
 /// handle closes the socket and tears down every object the `ObjectServer`
 /// holds. zbus dispatches each inbound method call on its own task, so
 /// nothing here has to *poll* the connection — but something has to keep it
-/// in scope. Looping on `events_rx.next()` does exactly that, and does useful
+/// in scope. The loop in [`relay`] does exactly that, and does useful
 /// work at the same time. `events_tx` is never dropped (a clone lives inside
 /// each served interface for as long as the object server does), so on the
-/// happy path this loop never ends.
+/// happy path this loop ends only when a signal asks the daemon to stop.
 ///
 /// Stage 3's `dbus::run` parked on `std::future::pending()` here and called
 /// `std::process::exit(0)` for the second-instance case. Both are gone: a
@@ -1804,7 +1817,11 @@ fn dbus_worker_stream() -> impl Stream<Item = Message> {
         // with `try_send` (a bus reply is never blocked on this loop keeping
         // up — see `dbus.rs`), so a full channel degrades to a logged,
         // dropped event rather than backing method calls up.
-        let (events_tx, mut events_rx) = mpsc::channel::<dbus::DaemonEvent>(8);
+        let (events_tx, events_rx) = mpsc::channel::<dbus::DaemonEvent>(8);
+
+        // Before the names are claimed, so that no call is accepted while a
+        // signal would still end the process at once.
+        let stop = stop::Signals::catch().first();
 
         match dbus::serve(&connection, events_tx).await {
             Ok(dbus::ServeOutcome::Serving {
@@ -1842,54 +1859,8 @@ fn dbus_worker_stream() -> impl Stream<Item = Message> {
                 // needs no live theme.
                 let icon_tile = SIZES.icon_tile;
 
-                while let Some(event) = events_rx.next().await {
-                    let message = match event {
-                        dbus::DaemonEvent::Notify {
-                            id,
-                            replaces_id,
-                            app_name,
-                            app_icon,
-                            summary,
-                            body,
-                            actions,
-                            hints,
-                            expire_timeout,
-                        } => {
-                            let plain = dbus::hints_to_plain(&hints);
-                            let parsed = store::parse_hints(&plain, &app_icon, icon_tile);
-                            Message::Notify(NotifyRequest {
-                                id,
-                                replaces_id,
-                                app_name,
-                                app_icon,
-                                // Clients send Pango markup regardless of what
-                                // `GetCapabilities` advertises, so it is
-                                // stripped on the way in rather than rendered
-                                // as literal angle brackets.
-                                summary: store::strip_markup(&summary),
-                                body: store::strip_markup(&body),
-                                actions: unpack_actions(&actions),
-                                urgency: parsed.urgency,
-                                image: parsed.image,
-                                expire_timeout,
-                                transient: parsed.transient,
-                                resident: parsed.resident,
-                            })
-                        }
-                        dbus::DaemonEvent::CloseNotification { id } => {
-                            Message::CloseNotification(id)
-                        }
-                        dbus::DaemonEvent::ToggleCentre => Message::ToggleCentre,
-                        dbus::DaemonEvent::OpenCentre => Message::OpenCentre,
-                        dbus::DaemonEvent::CloseCentre => Message::CloseCentre,
-                        dbus::DaemonEvent::SetDnd { manual } => Message::SetDnd(manual),
-                        dbus::DaemonEvent::DismissAll => Message::DismissAll,
-                        dbus::DaemonEvent::Dismiss { id } => Message::Dismiss(id),
-                    };
-                    if sender.send(message).await.is_err() {
-                        break;
-                    }
-                }
+                let leave = dbus::release_names(&connection);
+                relay(events_rx, sender, icon_tile, stop, leave).await;
             }
             Ok(dbus::ServeOutcome::AlreadySecondInstance) => {
                 // Same reasoning as the connect-failure arm above: an
@@ -1911,6 +1882,94 @@ fn dbus_worker_stream() -> impl Stream<Item = Message> {
     })
 }
 
+/// How long [`relay`] waits for one more accepted call before it takes it that
+/// there is none. A call that was read before the names were given up may
+/// still be on its way through `zbus`.
+const QUIET: Duration = Duration::from_millis(100);
+
+/// The longest that giving up the names, and then handing over the last calls,
+/// may each take. A caller that ignores the lost name must not delay the stop.
+const LAST_CALLS_LIMIT: Duration = Duration::from_secs(1);
+
+/// Passes what the bus interfaces accepted on to `update`, until `stop` ends.
+/// Then it runs `leave`, which gives up the names, passes on what is left and
+/// sends [`Message::Stop`] after it.
+async fn relay(
+    mut events: mpsc::Receiver<dbus::DaemonEvent>,
+    mut sender: mpsc::Sender<Message>,
+    icon_tile: f32,
+    stop: impl Future<Output = ()>,
+    leave: impl Future<Output = ()>,
+) {
+    let mut stop = std::pin::pin!(stop);
+    loop {
+        let event = tokio::select! {
+            () = &mut stop => break,
+            event = events.next() => event,
+        };
+        let Some(event) = event else { return };
+        if sender.send(to_message(event, icon_tile)).await.is_err() {
+            return;
+        }
+    }
+
+    let _ = tokio::time::timeout(LAST_CALLS_LIMIT, leave).await;
+    let last_calls = async {
+        while let Ok(Some(event)) = tokio::time::timeout(QUIET, events.next()).await {
+            if sender.send(to_message(event, icon_tile)).await.is_err() {
+                break;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(LAST_CALLS_LIMIT, last_calls).await;
+    let _ = sender.send(Message::Stop).await;
+}
+
+/// What `update` is told about one accepted call.
+fn to_message(event: dbus::DaemonEvent, icon_tile: f32) -> Message {
+    match event {
+        dbus::DaemonEvent::Notify {
+            id,
+            replaces_id,
+            app_name,
+            app_icon,
+            summary,
+            body,
+            actions,
+            hints,
+            expire_timeout,
+        } => {
+            let plain = dbus::hints_to_plain(&hints);
+            let parsed = store::parse_hints(&plain, &app_icon, icon_tile);
+            Message::Notify(NotifyRequest {
+                id,
+                replaces_id,
+                app_name,
+                app_icon,
+                // Clients send Pango markup regardless of what
+                // `GetCapabilities` advertises, so it is
+                // stripped on the way in rather than rendered
+                // as literal angle brackets.
+                summary: store::strip_markup(&summary),
+                body: store::strip_markup(&body),
+                actions: unpack_actions(&actions),
+                urgency: parsed.urgency,
+                image: parsed.image,
+                expire_timeout,
+                transient: parsed.transient,
+                resident: parsed.resident,
+            })
+        }
+        dbus::DaemonEvent::CloseNotification { id } => Message::CloseNotification(id),
+        dbus::DaemonEvent::ToggleCentre => Message::ToggleCentre,
+        dbus::DaemonEvent::OpenCentre => Message::OpenCentre,
+        dbus::DaemonEvent::CloseCentre => Message::CloseCentre,
+        dbus::DaemonEvent::SetDnd { manual } => Message::SetDnd(manual),
+        dbus::DaemonEvent::DismissAll => Message::DismissAll,
+        dbus::DaemonEvent::Dismiss { id } => Message::Dismiss(id),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -1924,6 +1983,7 @@ mod tests {
     use iced::futures::executor::block_on;
     use iced::widget::operation::RelativeOffset;
     use iced::{Rectangle, Size, Vector};
+    use midgard_config::state::rusqlite;
 
     use midgard::theme::{INDEX_TOML, Mode, ResolveOptions, ThemeFile};
 
@@ -2982,6 +3042,61 @@ mod tests {
 
         std::fs::remove_file(&config).expect("the file is there");
         assert_eq!(count(&home.start()), 0);
+    }
+
+    #[test]
+    fn a_stop_saves_changes_still_waiting() {
+        let home = Home::new("stop");
+        let mut daemon = home.start();
+        let file = home.0.join("state/ratatoskr/state.db");
+        let other = rusqlite::Connection::open(&file).expect("a second connection");
+        other.execute_batch("BEGIN IMMEDIATE").expect("the lock");
+
+        for id in 1..=20 {
+            notify(&mut daemon, id, "mail");
+        }
+        let lock = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            other.execute_batch("COMMIT").expect("the lock is let go");
+        });
+        let _ = daemon.update(Message::Stop);
+
+        // Read at once, with the daemon still there.
+        let count = rusqlite::Connection::open(&file)
+            .expect("a connection")
+            .query_row("SELECT count(*) FROM notification", [], |row| row.get(0));
+        assert_eq!(count, Ok(20));
+        lock.join().expect("the lock is let go");
+    }
+
+    #[tokio::test]
+    async fn a_stop_hands_over_every_accepted_call_first() {
+        let (mut events, inbox) = mpsc::channel(8);
+        let (sender, messages) = mpsc::channel(8);
+        for id in 1..=3 {
+            events
+                .try_send(dbus::DaemonEvent::Dismiss { id })
+                .expect("room for it");
+        }
+        // One more that arrives while the names are being given up.
+        let leave = async move {
+            events
+                .try_send(dbus::DaemonEvent::Dismiss { id: 4 })
+                .expect("room for it");
+        };
+
+        let relayed = relay(inbox, sender, 32.0, async {}, leave);
+        let (_, messages) = tokio::join!(relayed, messages.collect::<Vec<_>>());
+
+        let seen: Vec<_> = messages
+            .iter()
+            .map(|message| match message {
+                Message::Dismiss(id) => *id,
+                Message::Stop => 0,
+                _ => u32::MAX,
+            })
+            .collect();
+        assert_eq!(seen, [1, 2, 3, 4, 0]);
     }
 
     #[test]

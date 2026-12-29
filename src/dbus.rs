@@ -881,6 +881,19 @@ pub async fn serve(
     }
 }
 
+/// Gives up both names, so that no new call arrives while the daemon stops. A
+/// caller is then told that there is no service, and does not get an id for a
+/// notification that would be lost.
+pub async fn release_names(connection: &Connection) {
+    for name in [NOTIFICATIONS_SERVICE_NAME, CONTROL_SERVICE_NAME] {
+        // An error leaves nothing to do: the end of the process gives the
+        // name up too.
+        if let Err(err) = connection.release_name(name).await {
+            tracing::debug!(name, error = %err, "ratatoskr: could not release the name");
+        }
+    }
+}
+
 /// Emits `NotificationClosed(id, reason)` on
 /// `org.freedesktop.Notifications` from *outside* a served method.
 ///
