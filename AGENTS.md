@@ -32,6 +32,11 @@ stage and says so in its handoff. A stale AGENTS.md is a bug.
 > settings (board, branches, gate, what needs Jordan) in `docs/DISPATCH.md`.
 > PLAN.md is the v0.1 build plan; its binding sections still hold.
 >
+> **2026-12-28 — history is saved before a stop**
+> (MidgardDesktop/ratatoskr#57). SIGTERM and SIGINT are caught, and what was
+> accepted is handled and written first. See "History on disk". No one has
+> stopped the running daemon with this change yet.
+>
 > **2026-12-25 — the theme is live `libmidgard`**
 > (MidgardDesktop/ratatoskr#15). `saola-theme` is gone; `libmidgard-v2.4.0` with the
 > `live` feature takes its place. `Daemon` holds an `Arc<Theme>` from
@@ -332,6 +337,18 @@ session. Surfaces do draw on one (confirmed by Jordan, 2026-12-25).
     thread tries again before the next change and once a minute. That is the
     one timer in this crate's own threads, and it runs only while something is
     waiting.
+  - Changes that wait together are saved together (one transaction for the
+    removals, one for the saves). An entry that SQLite refuses stays waiting,
+    and the rest of its batch is committed without it.
+  - Dropping `history::History` writes what is waiting, and waits at most 5 s
+    for it. So every way out that unwinds saves the history; `std::process::exit`
+    skips it, and only the stop's own give-up uses that.
+  - SIGTERM and SIGINT (`src/stop.rs`) ask for a stop instead of ending the
+    process. The D-Bus worker (`relay` in `main.rs`) gives up both names,
+    passes on every call it has accepted and then sends `Message::Stop`, which
+    saves and exits. A second signal, or 10 s (`stop::STOP_LIMIT`), ends the
+    process at once. A new source of history changes must be handled before
+    `Message::Stop` in the same way.
   - Without a usable database, one warning is logged and history stays in
     memory.
   - Tests pass a temporary folder as `history::Place`. Never open the real

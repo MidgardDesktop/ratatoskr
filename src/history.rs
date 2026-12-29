@@ -30,8 +30,14 @@
 //! not be written is kept in [`Waiting`] and tried again before the next
 //! change, or after [`RETRY_AFTER`] if none comes. That wait is the one
 //! exception to the rule that nothing here ticks, and it runs only while
-//! something has to be done again. If the daemon stops first, what is waiting
-//! is lost.
+//! something has to be done again. An entry that SQLite refuses is kept the
+//! same way, and the rest of its batch is saved without it.
+//!
+//! # Stopping
+//!
+//! Dropping [`History`] writes what is still waiting before it returns, so
+//! every way out of the daemon that unwinds saves the history. It waits
+//! [`SAVE_LIMIT`] at most. What could not be written by then is lost.
 //!
 //! # Deleted text
 //!
@@ -63,6 +69,11 @@ const APP: &str = "ratatoskr";
 /// not be emptied, is tried again with no new change.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 
+/// The longest that a stop waits for the thread to write what is left. As long
+/// as SQLite waits for another program's lock, and well inside
+/// [`crate::stop::STOP_LIMIT`].
+const SAVE_LIMIT: Duration = Duration::from_secs(5);
+
 /// The steps that make the tables. Released steps are permanent: never change,
 /// reorder or remove one, only add to the end.
 ///
@@ -93,12 +104,16 @@ pub enum Place {
     Folder(PathBuf),
 }
 
-/// The sending end of the thread that owns the database.
+/// The sending end of the thread that owns the database. Dropping it waits
+/// until everything that was sent is written: see the module docs.
 #[derive(Debug)]
 pub struct History {
-    changes: mpsc::Sender<Change>,
-    #[cfg(test)]
-    thread: Option<thread::JoinHandle<()>>,
+    /// `None` only while dropping: closing the channel ends the thread.
+    changes: Option<mpsc::Sender<Change>>,
+    /// Nothing is ever sent. It disconnects when the thread has ended.
+    ended: mpsc::Receiver<()>,
+    /// How long dropping waits for that.
+    limit: Duration,
 }
 
 impl History {
@@ -107,19 +122,24 @@ impl History {
     pub fn start(place: Place) -> (Self, oneshot::Receiver<SavedRows>) {
         let (changes, inbox) = mpsc::channel();
         let (loaded, rows) = oneshot::channel();
+        let (running, ended) = mpsc::channel::<()>();
         let thread = thread::Builder::new()
             .name("history".to_string())
-            .spawn(move || run(&place, &inbox, loaded));
-        if let Err(err) = &thread {
+            .spawn(move || {
+                // Dropped when the thread ends, however it ends.
+                let _running = running;
+                run(&place, &inbox, loaded);
+            });
+        if let Err(err) = thread {
             tracing::warn!(
                 error = %err,
                 "ratatoskr: could not start the history thread — keeping history in memory only"
             );
         }
         let history = Self {
-            changes,
-            #[cfg(test)]
-            thread: thread.ok(),
+            changes: Some(changes),
+            ended,
+            limit: SAVE_LIMIT,
         };
         (history, rows)
     }
@@ -127,15 +147,27 @@ impl History {
     /// Queues one change. Never waits.
     pub fn send(&self, change: Change) {
         // An error means that the thread ended, and it has logged why.
-        let _ = self.changes.send(change);
+        if let Some(changes) = &self.changes {
+            let _ = changes.send(change);
+        }
     }
 
-    /// Waits until everything that was sent is written.
+    /// Waits until everything that was sent is written, however long a busy
+    /// test machine takes.
     #[cfg(test)]
-    pub fn finish(self) {
-        drop(self.changes);
-        if let Some(thread) = self.thread {
-            thread.join().expect("the history thread does not panic");
+    pub fn finish(mut self) {
+        self.limit = Duration::from_secs(60);
+    }
+}
+
+impl Drop for History {
+    fn drop(&mut self) {
+        // The thread still reads what is in the channel, and then ends.
+        drop(self.changes.take());
+        if self.ended.recv_timeout(self.limit) == Err(RecvTimeoutError::Timeout) {
+            tracing::warn!(
+                "ratatoskr: the history was not saved in time — the last changes may be lost"
+            );
         }
     }
 }
@@ -151,7 +183,8 @@ fn run(place: &Place, inbox: &mpsc::Receiver<Change>, loaded: oneshot::Sender<Sa
     serve(log, inbox, RETRY_AFTER);
 }
 
-fn serve(mut log: Log, inbox: &mpsc::Receiver<Change>, retry_after: Duration) {
+/// Gives the log back, for the tests to look at.
+fn serve(mut log: Log, inbox: &mpsc::Receiver<Change>, retry_after: Duration) -> Log {
     log.follow([]);
     loop {
         let next = if log.is_behind() {
@@ -170,6 +203,10 @@ fn serve(mut log: Log, inbox: &mpsc::Receiver<Change>, retry_after: Duration) {
     if log.is_behind() {
         log.follow([]);
     }
+    if log.is_behind() {
+        tracing::warn!("ratatoskr: stopping before everything in the saved history is up to date");
+    }
+    log
 }
 
 /// The changes that are not on disk yet, by row.
@@ -205,6 +242,10 @@ struct Log {
     warned_save: bool,
     warned_delete: bool,
     warned_wal: bool,
+    /// How many times saving has committed, so that a test can see that
+    /// changes are written together.
+    #[cfg(test)]
+    save_commits: usize,
 }
 
 impl Log {
@@ -241,6 +282,8 @@ impl Log {
                     warned_save: false,
                     warned_delete: false,
                     warned_wal: false,
+                    #[cfg(test)]
+                    save_commits: 0,
                 };
                 Some((log, rows))
             }
@@ -342,30 +385,41 @@ impl Log {
     }
 
     fn save_waiting(&mut self) {
-        let Some((&newest, _)) = self.waiting.save.last_key_value() else {
+        if self.waiting.save.is_empty() {
+            return;
+        }
+        let error = match self.try_saving() {
+            Ok((saved, refused)) => {
+                for row in saved {
+                    self.waiting.save.remove(&row);
+                    self.newest_row = self.newest_row.max(row);
+                }
+                refused
+            }
+            Err(error) => Some(error),
+        };
+        let Some(error) = error else {
+            self.warned_save = false;
             return;
         };
-        match self.try_saving() {
-            Ok(()) => {
-                self.waiting.save.clear();
-                self.newest_row = self.newest_row.max(newest);
-                self.warned_save = false;
-            }
-            Err(error) => {
-                // What was written before the failure may be in the log.
-                self.wal_needs_emptying = true;
-                if !self.warned_save {
-                    self.warned_save = true;
-                    tracing::warn!(
-                        "ratatoskr: could not save notifications to the saved history — \
-                         trying again until it works: {error}"
-                    );
-                }
-            }
+        // What was written before the failure may be in the log.
+        self.wal_needs_emptying = true;
+        if !self.warned_save {
+            self.warned_save = true;
+            tracing::warn!(
+                "ratatoskr: could not save notifications to the saved history — \
+                 trying again until it works: {error}"
+            );
         }
     }
 
-    fn try_saving(&mut self) -> rusqlite::Result<()> {
+    /// Saves what is waiting in one transaction. Gives the rows that are now
+    /// on disk, and the first error of an entry that SQLite refused. Such an
+    /// entry undoes only its own statement, so the others are still committed.
+    /// Any other error undoes all of them.
+    fn try_saving(&mut self) -> rusqlite::Result<(Vec<i64>, Option<rusqlite::Error>)> {
+        let mut saved = Vec::new();
+        let mut refused = None;
         let transaction = self.database.transaction()?;
         {
             let mut save = transaction.prepare_cached(
@@ -379,17 +433,29 @@ impl Log {
                      arrived_at = excluded.arrived_at",
             )?;
             for (row, entry) in &self.waiting.save {
-                save.execute(params![
+                let result = save.execute(params![
                     row,
                     entry.app_name,
                     entry.summary,
                     entry.body,
                     urgency_to_byte(entry.urgency),
                     to_millis(entry.posted_at),
-                ])?;
+                ]);
+                match result {
+                    Ok(_) => saved.push(*row),
+                    Err(error) if refuses_one_entry(&error) => {
+                        refused.get_or_insert(error);
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
-        transaction.commit()
+        transaction.commit()?;
+        #[cfg(test)]
+        {
+            self.save_commits += 1;
+        }
+        Ok((saved, refused))
     }
 
     fn row(&self, key: EntryKey) -> i64 {
@@ -428,6 +494,14 @@ impl Log {
             );
         }
     }
+}
+
+/// Whether the error is about the one entry that was being written.
+fn refuses_one_entry(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::ConstraintViolation | rusqlite::ErrorCode::TooBig)
+    )
 }
 
 /// Sets the connection up and reads all rows, oldest first.
@@ -781,7 +855,9 @@ mod tests {
         sql(&other, "BEGIN IMMEDIATE");
 
         let (sender, inbox) = mpsc::channel();
-        let thread = thread::spawn(move || serve(log, &inbox, Duration::from_millis(5)));
+        let thread = thread::spawn(move || {
+            serve(log, &inbox, Duration::from_millis(5));
+        });
         sender.send(Change::Clear).expect("the inbox is open");
         // Time for the first try, and for some more, to fail.
         thread::sleep(Duration::from_millis(50));
@@ -924,5 +1000,107 @@ mod tests {
 
         log.follow([save(New(2), "another")]);
         assert!(!folder.holds(SECRET));
+    }
+
+    /// Holds the write lock for a moment, then lets go.
+    fn lock_for(folder: &Folder, time: Duration) -> thread::JoinHandle<()> {
+        let other = rusqlite::Connection::open(folder.app().join("state.db"));
+        let other = other.expect("a second connection");
+        sql(&other, "BEGIN IMMEDIATE");
+        thread::spawn(move || {
+            thread::sleep(time);
+            sql(&other, "COMMIT");
+        })
+    }
+
+    fn rows_on_disk(folder: &Folder) -> i64 {
+        let database = rusqlite::Connection::open(folder.app().join("state.db"));
+        let count = "SELECT count(*) FROM notification";
+        database
+            .expect("a connection")
+            .query_row(count, [], |row| row.get(0))
+            .expect("the table is there")
+    }
+
+    #[test]
+    fn a_stop_saves_the_changes_that_are_still_waiting() {
+        let folder = Folder::new();
+        folder.run(vec![]);
+        let (history, rows) = History::start(Place::Folder(folder.0.clone()));
+        block_on(rows).expect("the database is usable");
+
+        let lock = lock_for(&folder, Duration::from_millis(200));
+        for number in 1..=1000 {
+            history.send(save(New(number), "waiting"));
+        }
+        drop(history);
+
+        assert_eq!(rows_on_disk(&folder), 1000);
+        lock.join().expect("the lock is let go");
+    }
+
+    #[test]
+    fn changes_that_wait_together_are_written_together() {
+        let folder = Folder::new();
+        let (log, _other) = open_two(&folder);
+        let (sender, inbox) = mpsc::channel();
+        for number in 1..=1000 {
+            sender
+                .send(save(New(number), "one"))
+                .expect("the inbox is open");
+        }
+        drop(sender);
+        let commits = serve(log, &inbox, RETRY_AFTER).save_commits;
+
+        assert_eq!(commits, 1);
+        assert_eq!(rows_on_disk(&folder), 1000);
+    }
+
+    #[test]
+    fn a_stop_does_not_wait_longer_than_its_limit() {
+        let folder = Folder::new();
+        folder.run(vec![]);
+        let (mut history, rows) = History::start(Place::Folder(folder.0.clone()));
+        block_on(rows).expect("the database is usable");
+        history.limit = Duration::from_millis(50);
+
+        let other = rusqlite::Connection::open(folder.app().join("state.db"));
+        let other = other.expect("a second connection");
+        sql(&other, "BEGIN IMMEDIATE");
+        history.send(save(New(1), "one"));
+        let start = std::time::Instant::now();
+        let warning = crate::tests::warnings_logged_by(|| drop(history));
+
+        // SQLite itself would wait five seconds for the lock.
+        assert!(start.elapsed() < Duration::from_secs(4));
+        assert!(warning.contains("not saved in time"), "{warning}");
+        sql(&other, "COMMIT");
+    }
+
+    #[test]
+    fn one_change_that_cannot_be_written_does_not_hold_back_the_others() {
+        let folder = Folder::new();
+        let (mut log, other) = open_two(&folder);
+        sql(
+            &other,
+            "CREATE TRIGGER refuse BEFORE INSERT ON notification WHEN NEW.title = 'refused'
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        );
+
+        let warning = crate::tests::warnings_logged_by(|| {
+            log.follow([
+                save(New(1), "one"),
+                save(New(2), "refused"),
+                save(New(3), "three"),
+            ]);
+        });
+
+        assert_eq!(rows_on_disk(&folder), 2);
+        assert!(warning.contains("could not save"), "{warning}");
+        assert!(log.is_behind(), "the refused one is tried again");
+        sql(&other, "DROP TRIGGER refuse");
+        log.follow([]);
+        assert_eq!(rows_on_disk(&folder), 3);
+        assert!(!log.is_behind());
     }
 }
