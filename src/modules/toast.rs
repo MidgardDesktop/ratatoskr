@@ -1,5 +1,7 @@
-//! The toast stack: style guide §6's notification card, animating §5's exact
-//! timing.
+//! The toast stack: the notification card of the Midgard style guide §8,
+//! with the popup timing of §6 ("Notification popups"). The guide, at the tag
+//! this crate pins:
+//! <https://github.com/MidgardDesktop/libmidgard/blob/libmidgard-v2.4.0/design/MIDGARD-STYLE-GUIDE.md>
 //!
 //! Lifted from `saola-capture::modules::toast` — the interim implementation
 //! that repo wrote explicitly to be handed over here — and generalized from
@@ -11,19 +13,10 @@
 //!   notification centre (Stage 7) renders the same model. See
 //!   `modules/mod.rs` for the two documented deviations from the panel's
 //!   module pattern that follow from this.
-//! - **The styles moved up.** Capture derived an `ink_card_style` locally
-//!   because saola-theme had no opaque-ink card helper; v0.13 ships
-//!   [`saola_theme::style::container::notification_card`],
-//!   [`saola_theme::style::notification::life_rule`] and
-//!   [`saola_theme::style::notification::icon_tile`], plus the
-//!   `sizes.icon_tile` / `sizes.life_rule` tokens capture had to invent as
-//!   local constants. Nothing in this file names a color, a size or a
-//!   duration of its own. **As of the `saola-theme-v0.14.0` pin every one
-//!   of those helpers also takes the card's `alpha`**, so the four local
-//!   alpha-carrying copies this file used to hold (the urgent card, the
-//!   icon tile, the life rule and the action pill) are gone — each call
-//!   site now names the theme's own function. See
-//!   `docs/UPSTREAM-THEME-DEBT.md`'s "Closed" section.
+//! - **The styles moved up.** The card, the icon tile, the life rule and the
+//!   buttons are `libmidgard`'s own helpers, on the shell ground, each taking
+//!   the card's `alpha`. Nothing in this file names a color, a size or a
+//!   duration of its own.
 //! - **The timing became per-notification.** Capture's every toast lived
 //!   exactly `motion.toast_total`; a real `Notify` call carries its own
 //!   `expire_timeout`, and a critical one never expires at all. See "The
@@ -39,57 +32,54 @@
 //!
 //! # The three-phase envelope (teaching note)
 //!
-//! §5 fixes a toast's life at three phases: `motion.toast_in` sliding in
+//! §6 fixes a toast's life at three phases: `motion.toast_in` sliding in
 //! while fading in, then a rest span, then `motion.toast_out` fading out in
 //! place. The **rest span** is what varies per notification —
 //! [`crate::store::expiry_policy`] resolves it from `expire_timeout` and
-//! urgency (`-1` → the theme's `motion.toast_idle`; a positive value
-//! replaces it; `0` or `Urgency::Critical` → never) — and the entrance and
-//! exit bracket it either side. So the card's total life is
-//! `toast_in + rest + toast_out`, which for the theme's own default is
-//! `350 + 5000 + 1000 = 6350 ms`, §5's stated total exactly.
+//! urgency (`-1` → `BEHAVIOUR.toast_idle`; a positive value replaces it; `0`
+//! or `Urgency::Critical` → never) — and the entrance and exit bracket it
+//! either side. So the card's total life is `toast_in + rest + toast_out`.
+//! The two motion timings come from the theme (and are zero under reduced
+//! motion); the rest span does not change with the theme.
 //!
-//! [`card_alpha`] and [`life_fraction`] are that envelope. The **theme**
-//! owns the arithmetic now: `saola-theme-v0.14.0` added
-//! [`saola_theme::motion::toast_alpha_over`] and
-//! [`saola_theme::motion::life_fraction_over`], which take the rest span as
-//! a parameter instead of hardwiring `motion.toast_idle`, so a client's own
-//! `expire_timeout` is expressible upstream. The two functions below are
-//! now thin adapters: they turn this crate's [`ExpiryPolicy`] (which the
-//! theme has no notion of — a card that *never* leaves is a
-//! freedesktop-notification concept, not a design-system one) into the
-//! `rest_ms` those two take.
+//! [`card_alpha`] and [`life_fraction`] are that envelope. `libmidgard` owns
+//! the arithmetic ([`midgard::motion::toast_alpha_over`] and
+//! [`midgard::motion::life_fraction_over`]), and the two functions below are
+//! thin adapters: they turn this crate's [`ExpiryPolicy`] (a card that
+//! *never* leaves is a freedesktop-notification concept, not a design-system
+//! one) into the `rest_ms` those two take.
 //!
 //! # The slide-in, without a transform (teaching note)
 //!
-//! §5's "slide in from the right edge (`translateX(120% → 0)`)" has no iced
-//! 0.14 equivalent — there is no subtree transform, and no subtree opacity
-//! either. Capture's two workarounds carry over verbatim:
+//! §6's "slides in from the right edge, starting 120% of its width away" has
+//! no iced 0.14 equivalent — there is no subtree transform, and no subtree
+//! opacity either. Capture's two workarounds carry over:
 //!
 //! - **Travel** is a *leading spacer* that shrinks to zero
-//!   ([`slide_offset`]), on [`saola_theme::motion::ease_out`]'s curve — the
-//!   same curve the theme's own `toast_alpha_over` entrance rides, so §5's
-//!   `ease-out` slide and fade play as one movement. The toast surface is
-//!   declared exactly
-//!   `sizes.notification_card_width` wide, and a layer-shell surface has no
-//!   canvas past its own negotiated size, so a spacer one card wide pushes
-//!   the card fully off the surface — indistinguishable from off-screen.
-//!   (That is why 100% of the card width stands in for §5's 120%: anything
-//!   past 100% is already invisible.)
-//! - **Opacity** is per-color alpha scaling. `notification_card(t, alpha)`
-//!   takes the card's own alpha; every color drawn *inside* it is scaled
-//!   with [`saola_theme::ColorExt::with_opacity`] at the same alpha.
+//!   ([`slide_offset`]), on the easing of `motion.toast_in` — the same curve
+//!   the fade rides, so the slide and fade play as one movement. The stack is
+//!   given exactly `sizes.notification_card_width` (the surface is wider only
+//!   by the band its shadow needs), so a spacer one card wide pushes the card
+//!   fully out of the stack —
+//!   indistinguishable from off-screen. (That is why 100% of the card width
+//!   stands in for the guide's 120%: anything past 100% is already
+//!   invisible.)
+//! - **Opacity** is per-color alpha scaling. `notification_card` takes the
+//!   card's own alpha; every color drawn *inside* it is scaled with
+//!   [`midgard::ColorExt::with_opacity`] at the same alpha.
 
 use std::time::{Duration, Instant};
 
 use iced::widget::{Space, column, container, image, mouse_area, progress_bar, row, text};
-use iced::{Center, Element, Length, Subscription};
-use saola_theme::{Chrome, ColorExt, Surface, Theme};
+use iced::{Center, Element, Length, Padding, Subscription};
+use midgard::theme::{BEHAVIOUR, TypeRole};
+use midgard::{Chrome, ColorExt, Theme};
 
 use crate::store::{
     ExpiryPolicy, Notification, Store, ToastEntry, Urgency, action_pills, default_action,
     expiry_policy, invoke_action_policy,
 };
+use crate::surface;
 
 /// How many lines of body text a card reserves room for.
 ///
@@ -98,7 +88,7 @@ use crate::store::{
 /// body of unknown length: the height is fixed and the body clips. Two lines
 /// is the compromise — it covers the overwhelming majority of real
 /// notification bodies, and the notification centre (Stage 7) is where the
-/// full text lives when it doesn't. §6 specifies the body's size and leading
+/// full text lives when it doesn't. §8 specifies the body's size and leading
 /// but not a line count, so this is a local layout decision, not a spec
 /// value.
 const BODY_LINES: f32 = 2.0;
@@ -113,11 +103,14 @@ const BODY_LINES: f32 = 2.0;
 /// [`crate::store::Store::expire_toasts`] from removing a card before its
 /// fade-out has played.
 pub fn envelope(theme: &Theme) -> Duration {
-    Duration::from_millis(u64::from(theme.motion.toast_in) + u64::from(theme.motion.toast_out))
+    let motion = &theme.motion;
+    Duration::from_millis(
+        u64::from(motion.toast_in.duration) + u64::from(motion.toast_out.duration),
+    )
 }
 
 /// `Duration` → whole milliseconds, saturating, for the `u32`-millisecond
-/// shape `saola_theme::motion::fraction` takes. A rest span long enough to
+/// shape `midgard::motion::fraction` takes. A rest span long enough to
 /// overflow a `u32` of milliseconds (49 days) is not a real notification,
 /// but it is a reachable `expire_timeout`, so it clamps rather than wraps.
 fn as_millis_u32(span: Duration) -> u32 {
@@ -125,44 +118,42 @@ fn as_millis_u32(span: Duration) -> u32 {
 }
 
 /// The rest span this notification's card sits still for — its urgency and
-/// `expire_timeout` resolved against the theme's default
-/// (`motion.toast_idle`). A thin wrapper over
+/// `expire_timeout` resolved against Midgard's default
+/// (`BEHAVIOUR.toast_idle`). A thin wrapper over
 /// [`crate::store::expiry_policy`] so no view code has to remember which
-/// token is the default.
-pub fn rest_policy(theme: &Theme, notification: &Notification) -> ExpiryPolicy {
+/// value is the default. The same in every theme.
+pub fn rest_policy(notification: &Notification) -> ExpiryPolicy {
     expiry_policy(
         notification.expire_timeout,
         notification.urgency,
-        theme.motion.toast_idle,
+        BEHAVIOUR.toast_idle,
     )
 }
 
-/// The card's opacity at `elapsed`: [`saola_theme::motion::toast_alpha_over`]
+/// The card's opacity at `elapsed`: [`midgard::motion::toast_alpha_over`]
 /// fed this notification's own rest span — fade in over `motion.toast_in`
-/// (eased out), hold at `1.0` for the rest span, fade out over
+/// (on the theme's easing), hold at `1.0` for the rest span, fade out over
 /// `motion.toast_out`, then stay at `0.0`.
 ///
 /// [`ExpiryPolicy::Never`] (an urgent card, or an explicit
-/// `expire_timeout` of `0`) fades in and then holds at `1.0` forever: §5's
-/// "urgent notifications ... never auto-dismiss" is about the card leaving,
+/// `expire_timeout` of `0`) fades in and then holds at `1.0` forever: §6's
+/// "an urgent notification ... never dismisses itself" is about the card leaving,
 /// not about it arriving, so the entrance still plays. The theme has no way
 /// to say "never" — its rest span is a `u32` of milliseconds — so that one
 /// case is the arm below rather than an upstream call.
 pub fn card_alpha(theme: &Theme, policy: ExpiryPolicy, elapsed: Duration) -> f32 {
     match policy {
         ExpiryPolicy::After(rest) => {
-            saola_theme::motion::toast_alpha_over(theme, as_millis_u32(rest), elapsed)
+            midgard::motion::toast_alpha_over(theme, as_millis_u32(rest), elapsed)
         }
         ExpiryPolicy::Never => {
-            let entrance = Duration::from_millis(u64::from(theme.motion.toast_in));
+            let entrance = Duration::from_millis(u64::from(theme.motion.toast_in.duration));
             if elapsed < entrance {
-                // Still arriving. `toast_alpha_over` never looks at its
-                // `rest_ms` before `motion.toast_in` has elapsed (read its
-                // first branch), so any rest span returns the identical
-                // entrance curve here — which is why this arm can borrow
-                // the theme's own easing rather than re-deriving it and
-                // risking drift from §5.
-                saola_theme::motion::toast_alpha_over(theme, theme.motion.toast_idle, elapsed)
+                // Still arriving. `toast_alpha` shows the same entrance
+                // whatever the rest span, so this borrows the theme's own
+                // easing. Under reduced motion `entrance` is zero and the
+                // card is solid at once.
+                midgard::motion::toast_alpha(theme, elapsed)
             } else {
                 // Arrived, and never leaving.
                 1.0
@@ -172,45 +163,62 @@ pub fn card_alpha(theme: &Theme, policy: ExpiryPolicy, elapsed: Duration) -> f32
 }
 
 /// The life rule's remaining fraction at `elapsed`:
-/// [`saola_theme::motion::life_fraction_over`] fed the same rest span
+/// [`midgard::motion::life_fraction_over`] fed the same rest span
 /// [`card_alpha`] gets, so the countdown and the fade stay in step — full
 /// through the entrance (nothing to count down yet), draining linearly to
 /// `0.0` across the rest span, then empty through the fade-out.
 ///
-/// `None` means **this card has no life rule at all** — §5: "urgent
-/// notifications have no life rule and never auto-dismiss". A rule that
+/// `None` means **this card has no life rule at all** — §6: "an urgent
+/// notification has no life rule and never dismisses itself". A rule that
 /// never moves would be a lie about a card that never leaves, so the caller
 /// draws nothing rather than a full-width rule.
 pub fn life_fraction(theme: &Theme, policy: ExpiryPolicy, elapsed: Duration) -> Option<f32> {
     let ExpiryPolicy::After(rest) = policy else {
         return None;
     };
-    Some(saola_theme::motion::life_fraction_over(
+    Some(midgard::motion::life_fraction_over(
         theme,
         as_millis_u32(rest),
         elapsed,
     ))
 }
 
-/// The leading spacer width standing in for §5's `translateX` — a full card
-/// width at `elapsed == 0`, shrinking to `0` at `motion.toast_in` on
-/// [`saola_theme::motion::ease_out`]'s curve (§5 specifies `ease-out` for the
-/// entrance, and the theme's own `toast_alpha_over` eases the fade it plays
-/// alongside, so the two share one curve).
+/// The leading spacer width standing in for §6's `translateX` — a full card
+/// width at `elapsed == 0`, shrinking to `0` at `motion.toast_in`, on the
+/// easing the theme names for it (the same curve `toast_alpha` fades with).
 ///
 /// See this module's doc comment for why a spacer, and why 100% rather than
-/// §5's literal 120%.
+/// the style guide's literal 120%.
 pub fn slide_offset(theme: &Theme, elapsed: Duration) -> f32 {
-    let travelled = saola_theme::motion::ease_out(saola_theme::motion::fraction(
-        elapsed,
-        theme.motion.toast_in,
-    ));
+    let toast_in = theme.motion.toast_in;
+    let travelled = midgard::motion::ease(
+        toast_in.easing,
+        midgard::motion::fraction(elapsed, toast_in.duration),
+    );
     theme.sizes.notification_card_width * (1.0 - travelled)
 }
 
 // ---------------------------------------------------------------------
 // Surface geometry — pure, and called before any surface exists.
 // ---------------------------------------------------------------------
+
+/// The height of a card's text: the header line (title and application name)
+/// over [`BODY_LINES`] lines of body. [`card_height`] budgets it and
+/// [`card_view`] clips to it.
+///
+/// Rounded up to a whole pixel. Text size times line height is the only
+/// fraction in a surface's height: the rest is whole-pixel layout sizes. A
+/// surface is a whole number of pixels, so a fraction here can leave it
+/// shorter than its content, which squeezes the last card.
+fn text_block_height(theme: &Theme) -> f32 {
+    let size = |role| theme.typography.role(role).size;
+    let header = size(TypeRole::BodyStrong).max(size(TypeRole::Meta));
+    let line_height = theme.typography.line_height;
+    (header * line_height
+        + theme.sizes.gap_tight
+        + size(TypeRole::Secondary) * line_height * BODY_LINES)
+        .ceil()
+}
 
 /// One card's declared height, in logical pixels: the icon tile (or the text
 /// block, whichever is taller) inside `sizes.popover_padding` on every edge,
@@ -221,13 +229,10 @@ pub fn slide_offset(theme: &Theme, elapsed: Duration) -> f32 {
 /// and the surface arithmetic never has to ask about urgency; the urgent
 /// card simply leaves that strip empty.
 pub fn card_height(theme: &Theme, notification: &Notification) -> f32 {
-    let title = theme.typography.size.body * theme.typography.line_height;
-    let body = theme.typography.size.secondary * theme.typography.line_height;
-    let text_block = title + theme.sizes.gap_tight + body * BODY_LINES;
-    let content = text_block.max(theme.sizes.icon_tile);
+    let content = text_block_height(theme).max(theme.sizes.icon_tile);
 
     // Stage 6 ("Actions"): one extra row, `sizes.hit_target_bar` tall (the
-    // same fixed height `saola_theme::widget::pill_button_faded` declares
+    // same fixed height `midgard::widget::pill_button_faded` declares
     // its buttons at — see `pills_row` below), a
     // `sizes.gap_tight` below the icon/text row — only when this
     // notification actually has a pill to show (the `"default"` action
@@ -262,26 +267,19 @@ pub fn stack_height(theme: &Theme, toasts: &[ToastEntry]) -> u32 {
 // The module: state, messages, update, view, subscription.
 // ---------------------------------------------------------------------
 
-/// How often the stack redraws while at least one card is on screen:
-/// `motion.frame`, the theme's shared redraw cadence (32 ms — ~30 redraws a
-/// second, which reads as smooth for a rule that takes five seconds to
-/// drain).
+/// How often the stack redraws while it holds at least one card:
+/// `BEHAVIOUR.frame`, the shared redraw cadence of every animated Midgard
+/// surface.
 ///
 /// AGENTS.md's "every module maps to a signal, never a poll" has exactly one
-/// documented exception, and this is it: §5's motion cannot be expressed as
+/// documented exception, and this is it: §6's motion cannot be expressed as
 /// an event, so a card that is sliding, fading or draining its life rule has
 /// to be repainted on a timer. The gate is what keeps it an animation rather
 /// than a poll — [`Toasts::subscription`] returns `Subscription::none()`
-/// whenever the stack is empty, which is almost all of a desktop's day.
-///
-/// This used to be a local `const` (saola-capture's own interim cadence,
-/// carried over) because no token carried a *frame* interval — every
-/// `motion.*` value was a design duration. `saola-theme-v0.14.0` added
-/// `motion.frame` for exactly this, so every animated Saola surface now
-/// shares one cadence; see `docs/UPSTREAM-THEME-DEBT.md`'s "Closed" section.
-pub fn redraw_interval(theme: &Theme) -> Duration {
-    Duration::from_millis(u64::from(theme.motion.frame))
-}
+/// whenever the stack is empty, which is almost all of a desktop's day. It
+/// goes on while an open centre hides the cards, because this tick is also
+/// what expires them.
+pub const REDRAW_INTERVAL: Duration = Duration::from_millis(BEHAVIOUR.frame as u64);
 
 /// The toast stack's own message type, nested into `main.rs`'s outer
 /// `Message` as `Message::Toast(..)`.
@@ -293,12 +291,13 @@ pub fn redraw_interval(theme: &Theme) -> Duration {
 /// `&'a str`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
-    /// One [`redraw_interval`] elapsed. Carries no timestamp: `main.rs`
+    /// One [`REDRAW_INTERVAL`] elapsed. Carries no timestamp: `main.rs`
     /// passes the `now` it read alongside the message, the same
     /// "Tick wakes the update, it doesn't carry the clock" shape
     /// saola-capture's toast and flash modules use.
     Tick,
-    /// The pointer entered a card. Pauses **that card only** — §5's "hover
+    /// The pointer entered a card. Pauses the countdown of **that card
+    /// only**, not its entrance ([`Store::pause_toast`]) — §6's "hover
     /// pauses both" reads naturally as "the one you are pointing at", and
     /// per-card pause is what a `mouse_area` around a single card can
     /// express without the stack having to know which card is "the" one.
@@ -308,7 +307,7 @@ pub enum Message {
     /// A card was clicked outside any action pill. Dismisses the card
     /// (reason 2) unless the notification declared a `"default"` action, in
     /// which case this behaves exactly like [`Message::ActionClicked`] with
-    /// that action's key (style guide §6 / PLAN.md Stage 6: "the `default`
+    /// that action's key (PLAN.md Stage 6: "the `default`
     /// action key renders no pill; it fires on card click").
     Clicked(u32),
     /// One action pill was clicked — carries the notification id and the
@@ -372,6 +371,21 @@ impl Toasts {
         self.hovered
     }
 
+    /// The card under the pointer now shows the notification `id`: its app
+    /// sent a new one, which took the card over. The pointer has not moved,
+    /// so no `Hovered` will say so.
+    pub fn follow_hover(&mut self, id: u32) {
+        self.hovered = Some(id);
+    }
+
+    /// Forgets the hovered card and restarts its clock. For when the surface
+    /// goes away under the pointer.
+    pub fn release_hover(&mut self, store: &mut Store, now: Instant) {
+        if let Some(id) = self.hovered.take() {
+            store.resume_toast(id, now);
+        }
+    }
+
     /// Folds one message into the store and reports what the daemon still
     /// has to do about it.
     pub fn update(
@@ -395,7 +409,7 @@ impl Toasts {
             }
             Message::Hovered(id) => {
                 self.hovered = Some(id);
-                store.pause_toast(id, now);
+                store.pause_toast(id, now, limits);
                 Action::None
             }
             Message::Unhovered(id) => {
@@ -406,7 +420,7 @@ impl Toasts {
                 Action::None
             }
             // A notification carrying a `"default"` action fires it instead
-            // of dismissing — style guide §6 / PLAN.md Stage 6: "the
+            // of dismissing — PLAN.md Stage 6: "the
             // `default` action key renders no pill; it fires on card
             // click." A card with no `"default"` action dismisses exactly
             // as it always has.
@@ -456,10 +470,13 @@ impl Toasts {
         };
         let policy = invoke_action_policy(entry.notification.resident);
 
-        if self.hovered == Some(id) {
-            self.hovered = None;
-        }
+        // A card that stays on screen is still under the pointer and still
+        // paused. Forgetting it here would leave `release_hover` nothing to
+        // resume when the surface is replaced.
         if policy.close_after {
+            if self.hovered == Some(id) {
+                self.hovered = None;
+            }
             store.dismiss_toast(id);
         }
 
@@ -492,36 +509,23 @@ impl Toasts {
         stack.into()
     }
 
-    /// Ticks only while a card is on screen — see [`redraw_interval`] for
+    /// Ticks only while the stack holds a card — see [`REDRAW_INTERVAL`] for
     /// why this subscription exists at all and why the gate is the whole
     /// point of it.
-    ///
-    /// # Why this one takes the theme (teaching note)
-    ///
-    /// AGENTS.md's module pattern writes a subscription as
-    /// `fn subscription(&self)`, and this crate already documents (see
-    /// `modules/mod.rs`) that its modules are surfaces over one shared
-    /// model, so they take that model as a parameter rather than owning it.
-    /// The cadence is now a *token* (`motion.frame`), which lives in the
-    /// theme, and the theme reaches every other function in this module the
-    /// same way — as the first parameter, exactly as `view` takes it. So the
-    /// theme is threaded in here too rather than stored on [`Toasts`]: a
-    /// module that keeps its own copy of the theme is a module that can hold
-    /// a stale one, and `main.rs` already owns the single `Theme` value.
-    pub fn subscription(&self, theme: &Theme, store: &Store) -> Subscription<Message> {
+    pub fn subscription(&self, store: &Store) -> Subscription<Message> {
         if store.toasts().is_empty() {
             Subscription::none()
         } else {
-            iced::time::every(redraw_interval(theme)).map(|_instant| Message::Tick)
+            iced::time::every(REDRAW_INTERVAL).map(|_instant| Message::Tick)
         }
     }
 }
 
-/// One card at its current point in the §5 envelope, behind the shrinking
+/// One card at its current point in the §6 envelope, behind the shrinking
 /// leading spacer that stands in for the slide-in, wrapped in the
 /// `mouse_area` that carries hover and click.
 fn sliding_card<'a>(theme: &Theme, entry: &'a ToastEntry, now: Instant) -> Element<'a, Message> {
-    let policy = rest_policy(theme, &entry.notification);
+    let policy = rest_policy(&entry.notification);
     let elapsed = entry.stopwatch.elapsed(now);
     let alpha = card_alpha(theme, policy, elapsed);
     let life = life_fraction(theme, policy, elapsed);
@@ -539,7 +543,7 @@ fn sliding_card<'a>(theme: &Theme, entry: &'a ToastEntry, now: Instant) -> Eleme
         .into()
 }
 
-/// §6's notification card, as a function of the notification alone.
+/// §8's notification card, as a function of the notification alone.
 ///
 /// **Kept free of toast state on purpose.** Stage 6 adds the action pills
 /// inside this function, and Stage 7's notification centre renders the same
@@ -554,37 +558,39 @@ pub fn card_view<'a>(
     alpha: f32,
     life: Option<f32>,
 ) -> Element<'a, Message> {
-    let title_size = theme.typography.size.body;
-    let meta_size = theme.typography.size.meta;
-    let body_size = theme.typography.size.secondary;
+    let title = theme.typography.role(TypeRole::BodyStrong);
+    let meta = theme.typography.role(TypeRole::Meta);
+    let secondary_style = theme.typography.role(TypeRole::Secondary);
     let leading = iced::widget::text::LineHeight::Relative(theme.typography.line_height);
 
     // iced 0.14 has no subtree opacity, so the card's fade is applied to
     // every color it paints, one at a time — the same trick
-    // `saola_theme::style::container::notification_card` performs on the
-    // card's own chrome.
-    let primary = theme.on_ink.primary.with_opacity(alpha);
-    let secondary = theme.on_ink.secondary.with_opacity(alpha);
-    let tertiary = theme.on_ink.tertiary.with_opacity(alpha);
+    // `midgard::style::container::notification_card` performs on the card's
+    // own chrome. The colors are the shell ground's, so light and dark follow
+    // the theme.
+    let ground = &theme.ground(Chrome::Shell).text;
+    let primary = ground.primary.with_opacity(alpha);
+    let secondary = ground.secondary.with_opacity(alpha);
+    let tertiary = ground.tertiary.with_opacity(alpha);
 
     let header = row![
         text(&notification.summary)
-            .font(saola_theme::convert::ui_font(theme))
-            .size(title_size)
+            .font(midgard::convert::font(theme, TypeRole::BodyStrong))
+            .size(title.size)
             .line_height(leading)
             .color(primary),
         Space::new().width(Length::Fill),
         text(&notification.app_name)
-            .font(saola_theme::convert::ui_font_regular(theme))
-            .size(meta_size)
+            .font(midgard::convert::font(theme, TypeRole::Meta))
+            .size(meta.size)
             .line_height(leading)
             .color(tertiary),
     ]
     .align_y(Center);
 
     let body = text(&notification.body)
-        .font(saola_theme::convert::ui_font_regular(theme))
-        .size(body_size)
+        .font(midgard::convert::font(theme, TypeRole::Secondary))
+        .size(secondary_style.size)
         .line_height(leading)
         .color(secondary);
 
@@ -593,12 +599,9 @@ pub fn card_view<'a>(
     // before iced ever measures this text (see `card_height`): a body longer
     // than `BODY_LINES` must be cut off rather than push the card past the
     // surface it was sized for.
-    let text_block_height = title_size * theme.typography.line_height
-        + theme.sizes.gap_tight
-        + body_size * theme.typography.line_height * BODY_LINES;
     let text_block = container(column![header, body].spacing(theme.sizes.gap_tight))
         .width(Length::Fill)
-        .height(Length::Fixed(text_block_height))
+        .height(Length::Fixed(text_block_height(theme)))
         .clip(true);
 
     let icon_and_text = row![icon_tile(theme, notification, alpha), text_block]
@@ -620,27 +623,30 @@ pub fn card_view<'a>(
         .height(Length::Fixed(card_height(theme, notification)))
         .clip(true);
 
-    // §6's urgent variant (concept 10b): "a terracotta ring and no life
-    // rule". `saola_theme::style::container::card_urgent` is still *not* the
-    // helper for it — that one is `card` plus the ring, and `card`'s
-    // `Surface::Ink` arm paints an **ivory** card, where §6's notification
-    // card is solid ink. `notification_card_urgent` is the ink twin, added
-    // in `saola-theme-v0.14.0` and taking the card's own `alpha`; this file
-    // used to compose it by hand from `notification_card` + `accent_ring`.
+    // §8's urgent card: a ring in the accent and no life rule.
     if notification.urgency == Urgency::Critical {
-        card.style(saola_theme::style::container::notification_card_urgent(
-            theme, alpha,
+        card.style(midgard::style::container::notification_card_urgent(
+            theme,
+            Chrome::Shell,
+            alpha,
         ))
         .into()
     } else {
-        card.style(saola_theme::style::container::notification_card(
-            theme, alpha,
-        ))
-        .into()
+        card.style(card_style(theme, alpha)).into()
     }
 }
 
-/// §6's "36px icon tile": the notification's own decoded image if it had
+/// The normal card's style: `libmidgard`'s own, without a border where the
+/// theme has no outline ([`surface::without_empty_outline`]).
+fn card_style(theme: &Theme, alpha: f32) -> impl Fn(&iced::Theme) -> container::Style + use<> {
+    surface::without_empty_outline(
+        midgard::style::container::notification_card(theme, Chrome::Shell, alpha),
+        theme.ground(Chrome::Shell).elevation.overlay.outline.a,
+    )
+}
+
+/// §8's icon tile (`sizes.icon_tile`): the notification's own decoded image
+/// if it had
 /// one, otherwise the themed tile with a generic glyph in it.
 fn icon_tile<'a>(theme: &Theme, notification: &Notification, alpha: f32) -> Element<'a, Message> {
     let size = theme.sizes.icon_tile;
@@ -654,10 +660,11 @@ fn icon_tile<'a>(theme: &Theme, notification: &Notification, alpha: f32) -> Elem
             .height(Length::Fixed(size))
             .content_fit(iced::ContentFit::Cover)
             .into(),
-        None => saola_theme::icon(
-            saola_theme::Icon::Info,
+        None => midgard::icon(
+            theme,
+            midgard::Icon::Info,
             theme.sizes.icon_menu,
-            theme.on_ink.primary.with_opacity(alpha),
+            theme.ground(Chrome::Shell).text.primary.with_opacity(alpha),
         )
         .into(),
     };
@@ -667,27 +674,51 @@ fn icon_tile<'a>(theme: &Theme, notification: &Notification, alpha: f32) -> Elem
         .height(Length::Fixed(size))
         .align_x(Center)
         .align_y(Center)
-        .style(saola_theme::style::notification::icon_tile(theme, alpha))
+        .style(midgard::style::notification::icon_tile(
+            theme,
+            Chrome::Shell,
+            alpha,
+        ))
         .clip(true)
         .into()
 }
 
-/// §6's "3px life rule across the bottom", or an empty strip of the same
+/// §8's life rule across the bottom (`sizes.life_rule`), or an empty strip of
+/// the same
 /// height when this card has no rule (see [`life_fraction`]) — the empty
 /// strip is what keeps an urgent card exactly as tall as a normal one.
+///
+/// **A rounded card (teaching note).** The card's `clip(true)` cuts to a
+/// rectangle, not to the rounded shape, so a rule across the full width shows
+/// outside the bottom corners. The rule therefore runs along the flat part of
+/// the edge only, one `radius.card` in from each side. Its empty track is not
+/// painted there either: it would leave a pale line where the time has run
+/// out. A square card (radius 0) keeps the full width and the track.
 fn life_rule<'a>(theme: &Theme, life: Option<f32>, alpha: f32) -> Element<'a, Message> {
     let girth = theme.sizes.life_rule;
-    match life {
-        Some(remaining) => progress_bar(0.0..=1.0, remaining)
-            .length(Length::Fill)
-            .girth(Length::Fixed(girth))
-            .style(saola_theme::style::notification::life_rule(theme, alpha))
-            .into(),
-        None => Space::new().height(Length::Fixed(girth)).into(),
-    }
+    let Some(remaining) = life else {
+        return Space::new().height(Length::Fixed(girth)).into();
+    };
+
+    let corner = theme.geometry.radius.card;
+    let themed = midgard::style::notification::life_rule(theme, Chrome::Shell, alpha);
+    let rule = progress_bar(0.0..=1.0, remaining)
+        .length(Length::Fill)
+        .girth(Length::Fixed(girth))
+        .style(move |iced_theme: &iced::Theme| {
+            let mut style = themed(iced_theme);
+            if corner > 0.0 {
+                style.background = iced::Color::TRANSPARENT.into();
+            }
+            style
+        });
+
+    container(rule)
+        .padding(Padding::ZERO.left(corner).right(corner))
+        .into()
 }
 
-/// Style guide §6's "optional ivory action pills," one per non-`"default"`
+/// Style guide §8's optional buttons at rest, one per non-`"default"`
 /// action ([`action_pills`]) in `Notify`'s own order. `None` when this
 /// notification has none, so [`card_view`] can skip the row entirely — its
 /// height budget ([`card_height`]) agrees, so a card with no actions never
@@ -702,19 +733,10 @@ fn pills_row<'a>(
 
     let mut r = row![].spacing(theme.sizes.pill_gap);
     for action in pills {
-        // `emphasized: false` is the "Secondary" pill variant — the solid
-        // ivory pill with an ink label that §6's "optional ivory action
-        // pills" describe (`style::button::emphasis_faded` at
-        // `emphasized = false` *is* `rest_faded`'s recipe; the emphasized
-        // arm is the terracotta one, which a toast never wants). `alpha` is
-        // the card's own fade: iced 0.14 has no subtree opacity, so the
-        // pill has to be told. Before `saola-theme-v0.14.0` this was
-        // `widget::pill_button`'s geometry rebuilt by hand around a
-        // post-scaled `style::button::rest`, because neither took an
-        // `alpha`.
-        r = r.push(saola_theme::widget::pill_button_faded(
+        // `emphasized: false` is the button at rest. `alpha` is the card's
+        // own fade: iced 0.14 has no subtree opacity, so it has to be told.
+        r = r.push(midgard::widget::pill_button_faded(
             theme,
-            Surface::Ink,
             Chrome::Shell,
             &action.label,
             Some(Message::ActionClicked(notification.id, action.key.clone())),
@@ -727,10 +749,14 @@ fn pills_row<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
+    use midgard::theme::Mode;
+
     use super::*;
 
     fn theme() -> Theme {
-        Theme::saola()
+        Theme::default()
     }
 
     fn ms(millis: u64) -> Duration {
@@ -751,7 +777,7 @@ mod tests {
             expire_timeout,
             transient: false,
             resident: false,
-            posted_at: Instant::now(),
+            posted_at: SystemTime::UNIX_EPOCH,
         }
     }
 
@@ -769,67 +795,64 @@ mod tests {
         let t = theme();
         assert_eq!(
             envelope(&t),
-            ms(u64::from(t.motion.toast_in) + u64::from(t.motion.toast_out))
+            ms(u64::from(t.motion.toast_in.duration) + u64::from(t.motion.toast_out.duration))
         );
     }
 
     #[test]
     fn a_default_toasts_whole_life_is_the_style_guides_total() {
         let t = theme();
-        let policy = rest_policy(&t, &notification(1, Urgency::Normal, -1));
+        let policy = rest_policy(&notification(1, Urgency::Normal, -1));
         let ExpiryPolicy::After(rest) = policy else {
             panic!("a normal notification with expire_timeout -1 expires");
         };
         assert_eq!(
             rest + envelope(&t),
-            ms(u64::from(t.motion.toast_total)),
-            "§5: 0.35 s in + 5 s rest + 1 s out == the theme's toast_total"
+            ms(u64::from(t.motion.toast_total())),
+            "§6: entrance + 5 s rest + exit == the theme's toast_total"
         );
     }
 
     #[test]
     fn rest_policy_follows_urgency_and_expire_timeout() {
-        let t = theme();
         assert_eq!(
-            rest_policy(&t, &notification(1, Urgency::Normal, -1)),
-            ExpiryPolicy::After(ms(u64::from(t.motion.toast_idle)))
+            rest_policy(&notification(1, Urgency::Normal, -1)),
+            ExpiryPolicy::After(ms(u64::from(BEHAVIOUR.toast_idle)))
         );
         assert_eq!(
-            rest_policy(&t, &notification(1, Urgency::Normal, 2000)),
+            rest_policy(&notification(1, Urgency::Normal, 2000)),
             ExpiryPolicy::After(ms(2000))
         );
         assert_eq!(
-            rest_policy(&t, &notification(1, Urgency::Normal, 0)),
+            rest_policy(&notification(1, Urgency::Normal, 0)),
             ExpiryPolicy::Never
         );
         assert_eq!(
-            rest_policy(&t, &notification(1, Urgency::Critical, -1)),
+            rest_policy(&notification(1, Urgency::Critical, -1)),
             ExpiryPolicy::Never
         );
     }
 
     // -- card_alpha ---------------------------------------------------------
 
-    /// [`card_alpha`] must agree with saola-theme's own §5 encoding
-    /// wherever the theme can express the same thing. Since
-    /// `saola-theme-v0.14.0` this holds by construction — `card_alpha`
-    /// *calls* `toast_alpha_over`, which the theme itself proves equals
-    /// `toast_alpha` at the default span — so it is kept as a regression
+    /// [`card_alpha`] must agree with `libmidgard`'s own envelope wherever
+    /// that can express the same thing. It holds by construction —
+    /// `card_alpha` *calls* `toast_alpha_over` — so this is a regression
     /// guard on the adapter: it fails if this crate ever stops feeding the
-    /// theme the rest span the policy resolved (see
+    /// library the rest span the policy resolved (see
     /// [`the_rest_span_policy_is_what_reaches_the_themes_envelope`]).
     #[test]
     fn card_alpha_matches_the_theme_for_a_default_rest_span() {
         let t = theme();
-        let policy = ExpiryPolicy::After(ms(u64::from(t.motion.toast_idle)));
+        let policy = ExpiryPolicy::After(ms(u64::from(BEHAVIOUR.toast_idle)));
         for millis in [
             0, 1, 175, 349, 350, 351, 2500, 5349, 5350, 5900, 6349, 6350, 9000,
         ] {
             let elapsed = ms(millis);
             assert_eq!(
                 card_alpha(&t, policy, elapsed),
-                saola_theme::motion::toast_alpha(&t, elapsed),
-                "diverged from the theme's §5 envelope at {millis} ms"
+                midgard::motion::toast_alpha(&t, elapsed),
+                "diverged from the theme's §6 envelope at {millis} ms"
             );
         }
     }
@@ -837,7 +860,7 @@ mod tests {
     #[test]
     fn card_alpha_fades_in_then_holds_forever_for_a_card_that_never_leaves() {
         let t = theme();
-        let in_ms = u64::from(t.motion.toast_in);
+        let in_ms = u64::from(t.motion.toast_in.duration);
 
         assert_eq!(card_alpha(&t, ExpiryPolicy::Never, ms(0)), 0.0);
         assert_eq!(card_alpha(&t, ExpiryPolicy::Never, ms(in_ms)), 1.0);
@@ -851,8 +874,8 @@ mod tests {
     #[test]
     fn card_alpha_fades_out_over_the_exit_after_a_custom_rest_span() {
         let t = theme();
-        let in_ms = u64::from(t.motion.toast_in);
-        let out_ms = u64::from(t.motion.toast_out);
+        let in_ms = u64::from(t.motion.toast_in.duration);
+        let out_ms = u64::from(t.motion.toast_out.duration);
         let policy = ExpiryPolicy::After(ms(2000));
 
         assert_eq!(
@@ -880,19 +903,19 @@ mod tests {
     #[test]
     fn the_rest_span_policy_is_what_reaches_the_themes_envelope() {
         let t = theme();
-        let policy = rest_policy(&t, &notification(1, Urgency::Normal, 2000));
+        let policy = rest_policy(&notification(1, Urgency::Normal, 2000));
         assert_eq!(policy, ExpiryPolicy::After(ms(2000)));
 
         for millis in [0, 175, 350, 1000, 2349, 2350, 2900, 3350, 9000] {
             let elapsed = ms(millis);
             assert_eq!(
                 card_alpha(&t, policy, elapsed),
-                saola_theme::motion::toast_alpha_over(&t, 2000, elapsed),
+                midgard::motion::toast_alpha_over(&t, 2000, elapsed),
                 "the card's fade ignored the notification's own rest span at {millis} ms"
             );
             assert_eq!(
                 life_fraction(&t, policy, elapsed),
-                Some(saola_theme::motion::life_fraction_over(&t, 2000, elapsed)),
+                Some(midgard::motion::life_fraction_over(&t, 2000, elapsed)),
                 "the life rule ignored the notification's own rest span at {millis} ms"
             );
         }
@@ -901,13 +924,13 @@ mod tests {
     #[test]
     fn life_fraction_matches_the_theme_for_a_default_rest_span() {
         let t = theme();
-        let policy = ExpiryPolicy::After(ms(u64::from(t.motion.toast_idle)));
+        let policy = ExpiryPolicy::After(ms(u64::from(BEHAVIOUR.toast_idle)));
         for millis in [0, 1, 349, 350, 351, 2850, 5349, 5350, 5900, 6350, 9000] {
             let elapsed = ms(millis);
             assert_eq!(
                 life_fraction(&t, policy, elapsed),
-                Some(saola_theme::motion::life_fraction(&t, elapsed)),
-                "diverged from the theme's §5 life rule at {millis} ms"
+                Some(midgard::motion::life_fraction(&t, elapsed)),
+                "diverged from the theme's §6 life rule at {millis} ms"
             );
         }
     }
@@ -925,7 +948,7 @@ mod tests {
     #[test]
     fn life_fraction_drains_across_a_custom_rest_span() {
         let t = theme();
-        let in_ms = u64::from(t.motion.toast_in);
+        let in_ms = u64::from(t.motion.toast_in.duration);
         let policy = ExpiryPolicy::After(ms(2000));
 
         assert_eq!(life_fraction(&t, policy, ms(0)), Some(1.0));
@@ -946,30 +969,32 @@ mod tests {
     fn slide_offset_travels_a_full_card_width_over_the_entrance() {
         let t = theme();
         assert_eq!(slide_offset(&t, ms(0)), t.sizes.notification_card_width);
-        assert_eq!(slide_offset(&t, ms(u64::from(t.motion.toast_in))), 0.0);
+        assert_eq!(
+            slide_offset(&t, ms(u64::from(t.motion.toast_in.duration))),
+            0.0
+        );
         assert_eq!(
             slide_offset(&t, Duration::from_secs(60)),
             0.0,
             "the card stays put once it has arrived"
         );
 
-        let quarter = slide_offset(&t, ms(u64::from(t.motion.toast_in) / 4));
-        let half = slide_offset(&t, ms(u64::from(t.motion.toast_in) / 2));
+        let quarter = slide_offset(&t, ms(u64::from(t.motion.toast_in.duration) / 4));
+        let half = slide_offset(&t, ms(u64::from(t.motion.toast_in.duration) / 2));
         assert!(
             quarter > half && half > 0.0,
             "travel is monotonic: {quarter} then {half}"
         );
     }
 
-    /// §5 specifies `ease-out` for the entrance: the card covers more than
+    /// Both built-in themes ease the entrance out: the card covers more than
     /// half its travel in the first half of `motion.toast_in`, so what is
-    /// *left* at the midpoint is less than half a card width. A linear
-    /// slide — what this function did before `saola-theme-v0.14.0` shipped
-    /// `motion::ease_out` — would leave exactly half.
+    /// *left* at the midpoint is less than half a card width. A linear slide
+    /// would leave exactly half.
     #[test]
     fn the_slide_eases_out_rather_than_travelling_linearly() {
         let t = theme();
-        let half_way = slide_offset(&t, ms(u64::from(t.motion.toast_in) / 2));
+        let half_way = slide_offset(&t, ms(u64::from(t.motion.toast_in.duration) / 2));
         let linear = t.sizes.notification_card_width / 2.0;
 
         assert!(
@@ -980,10 +1005,13 @@ mod tests {
             half_way,
             t.sizes.notification_card_width
                 * (1.0
-                    - saola_theme::motion::ease_out(saola_theme::motion::fraction(
-                        ms(u64::from(t.motion.toast_in) / 2),
-                        t.motion.toast_in
-                    ))),
+                    - midgard::motion::ease(
+                        t.motion.toast_in.easing,
+                        midgard::motion::fraction(
+                            ms(u64::from(t.motion.toast_in.duration) / 2),
+                            t.motion.toast_in.duration
+                        )
+                    )),
             "the slide rides the theme's own curve, not a local one"
         );
     }
@@ -1070,6 +1098,7 @@ mod tests {
             icon_tile: 36.0,
             toast_idle_ms: 5000,
             toast_envelope_ms: 0,
+            toast_entrance_ms: 0,
             toast_max_stack: 3,
             history_cap: 100,
         }
@@ -1253,5 +1282,307 @@ mod tests {
             None,
             "the card the pointer was on just left the screen"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // A card under the pointer
+    // ------------------------------------------------------------------
+
+    /// One default card pushed at the returned time, with the limits of
+    /// `theme`.
+    fn timed_store(theme: &Theme, expire_timeout: i32) -> (Store, crate::store::Limits, Instant) {
+        let limits = crate::store::Limits {
+            toast_entrance_ms: theme.motion.toast_in.duration,
+            toast_envelope_ms: as_millis_u32(envelope(theme)),
+            ..limits()
+        };
+        let mut store = Store::new();
+        let start = Instant::now();
+        let card = notification(1, Urgency::Normal, expire_timeout);
+        store.notify(card, 0, false, start, &limits);
+        (store, limits, start)
+    }
+
+    fn elapsed(store: &Store, now: Instant) -> Duration {
+        store.toasts()[0].stopwatch.elapsed(now)
+    }
+
+    #[test]
+    fn a_card_hovered_during_its_entrance_counts_its_whole_rest_after_the_leave() {
+        let t = theme();
+        let (mut store, limits, start) = timed_store(&t, -1);
+        let entrance = ms(u64::from(t.motion.toast_in.duration));
+        let mut toasts = Toasts::default();
+
+        toasts.update(
+            Message::Hovered(1),
+            &mut store,
+            &limits,
+            start + entrance / 2,
+        );
+        assert_eq!(elapsed(&store, start + entrance / 2), entrance / 2);
+        let left = start + Duration::from_secs(60);
+        assert_eq!(elapsed(&store, left), entrance);
+
+        toasts.update(Message::Unhovered(1), &mut store, &limits, left);
+        assert_eq!(elapsed(&store, left), entrance, "no jump");
+        let whole = ms(u64::from(limits.toast_idle_ms)) + envelope(&t) - entrance;
+        assert!(
+            store
+                .expire_toasts(left + whole - ms(1), &limits)
+                .is_empty()
+        );
+        assert_eq!(store.expire_toasts(left + whole, &limits), vec![1]);
+    }
+
+    #[test]
+    fn a_card_left_during_its_entrance_carries_on_from_where_it_is() {
+        let t = theme();
+        let (mut store, limits, start) = timed_store(&t, -1);
+        let entrance = ms(u64::from(t.motion.toast_in.duration));
+        let mut toasts = Toasts::default();
+
+        toasts.update(
+            Message::Hovered(1),
+            &mut store,
+            &limits,
+            start + entrance / 4,
+        );
+        let left = start + entrance / 2;
+        toasts.update(Message::Unhovered(1), &mut store, &limits, left);
+
+        assert_eq!(elapsed(&store, left), entrance / 2);
+        assert_eq!(elapsed(&store, start + entrance * 2), entrance * 2);
+    }
+
+    #[test]
+    fn a_card_hovered_while_it_fades_out_comes_back_in_full() {
+        let t = theme();
+        let (mut store, limits, start) = timed_store(&t, -1);
+        let policy = rest_policy(&store.toasts()[0].notification);
+        let entrance = ms(u64::from(t.motion.toast_in.duration));
+        let rested = entrance + ms(u64::from(limits.toast_idle_ms));
+        let fading = start + rested + ms(u64::from(t.motion.toast_out.duration)) / 2;
+        assert!(card_alpha(&t, policy, elapsed(&store, fading)) < 1.0);
+        let mut toasts = Toasts::default();
+
+        toasts.update(Message::Hovered(1), &mut store, &limits, fading);
+
+        let later = fading + Duration::from_secs(60);
+        assert_eq!(card_alpha(&t, policy, elapsed(&store, later)), 1.0);
+        assert_eq!(life_fraction(&t, policy, elapsed(&store, later)), Some(0.0));
+        assert!(store.expire_toasts(later, &limits).is_empty());
+    }
+
+    #[test]
+    fn a_hovered_card_never_expires_in_a_theme_without_an_exit() {
+        let mut t = theme();
+        t.motion.toast_in.duration = 0;
+        t.motion.toast_out.duration = 0;
+        let (mut store, limits, start) = timed_store(&t, -1);
+        let mut toasts = Toasts::default();
+        let late = start + Duration::from_secs(60);
+
+        toasts.update(Message::Hovered(1), &mut store, &limits, late);
+
+        assert!(store.expire_toasts(late, &limits).is_empty());
+    }
+
+    #[test]
+    fn a_card_that_never_expires_finishes_its_entrance_under_the_pointer() {
+        let t = theme();
+        let (mut store, limits, start) = timed_store(&t, 0);
+        let mut toasts = Toasts::default();
+
+        toasts.update(Message::Hovered(1), &mut store, &limits, start);
+
+        let later = start + Duration::from_secs(60);
+        assert_eq!(
+            elapsed(&store, later),
+            ms(u64::from(t.motion.toast_in.duration))
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // The card's outline
+    // ------------------------------------------------------------------
+
+    fn styled(theme: &Theme, alpha: f32) -> container::Style {
+        card_style(theme, alpha)(&iced::Theme::Light)
+    }
+
+    fn upstream(theme: &Theme, alpha: f32) -> container::Style {
+        midgard::style::container::notification_card(theme, Chrome::Shell, alpha)(
+            &iced::Theme::Light,
+        )
+    }
+
+    /// Fully shown, part way through a fade and as good as gone.
+    const ALPHAS: [f32; 3] = [1.0, 0.5, 0.001];
+
+    #[test]
+    fn a_card_whose_theme_has_no_outline_has_no_border_width() {
+        for theme in [Theme::classic(Mode::Light), Theme::classic(Mode::Dark)] {
+            for alpha in ALPHAS {
+                let mut expected = upstream(&theme, alpha);
+                expected.border.width = 0.0;
+
+                assert_eq!(styled(&theme, alpha), expected, "alpha {alpha}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_whose_theme_has_an_outline_keeps_it_while_it_fades() {
+        for theme in [Theme::index(Mode::Light), Theme::index(Mode::Dark)] {
+            for alpha in ALPHAS.into_iter().chain([0.0]) {
+                let style = styled(&theme, alpha);
+
+                assert_eq!(style.border.width, theme.geometry.stroke.hairline);
+                assert_eq!(style, upstream(&theme, alpha), "alpha {alpha}");
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // The life rule, in pixels
+    // ------------------------------------------------------------------
+
+    /// A card drawn offscreen by the software renderer: RGBA bytes, row by
+    /// row, at an output scale.
+    struct Pixels {
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+    }
+
+    fn draw_card(theme: &Theme, life: Option<f32>, scale: f32) -> Pixels {
+        use iced::advanced::Layout;
+        use iced::advanced::layout::Limits;
+        use iced::advanced::renderer::{Headless, Style};
+        use iced::advanced::widget::Tree;
+
+        let notification = notification(1, Urgency::Normal, -1);
+        let size = iced::Size::new(
+            theme.sizes.notification_card_width,
+            card_height(theme, &notification),
+        );
+        // The software renderer, so that the test needs no GPU.
+        let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("a software renderer");
+
+        let mut view = card_view(theme, &notification, 1.0, life);
+        let mut tree = Tree::new(view.as_widget());
+        let node =
+            view.as_widget_mut()
+                .layout(&mut tree, &renderer, &Limits::new(iced::Size::ZERO, size));
+        view.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &iced::Theme::Light,
+            &Style {
+                text_color: iced::Color::BLACK,
+            },
+            Layout::new(&node),
+            iced::mouse::Cursor::Unavailable,
+            &iced::Rectangle::with_size(size),
+        );
+
+        let width = (size.width * scale).round() as u32;
+        let height = (size.height * scale).round() as u32;
+        // A background no theme paints, so the card's own shape stands out.
+        let rgba = renderer.screenshot(
+            iced::Size::new(width, height),
+            scale,
+            iced::Color::from_rgb8(0, 255, 0),
+        );
+        Pixels {
+            rgba,
+            width,
+            height,
+        }
+    }
+
+    /// The columns and the rows of every pixel that the life rule changes:
+    /// the difference from the same card without a rule.
+    fn painted_by_rule(theme: &Theme, life: f32, scale: f32) -> Vec<(u32, u32)> {
+        let with = draw_card(theme, Some(life), scale);
+        let without = draw_card(theme, None, scale);
+        with.rgba
+            .chunks(4)
+            .zip(without.rgba.chunks(4))
+            .zip((0..with.height).flat_map(|y| (0..with.width).map(move |x| (x, y))))
+            .filter_map(|((a, b), at)| (a != b).then_some(at))
+            .collect()
+    }
+
+    const SCALES: [f32; 4] = [1.0, 1.2, 1.5, 2.0];
+
+    /// Early, middle and late in the countdown. The last two leave a rule
+    /// shorter than Classic's corner radius.
+    const LIVES: [f32; 5] = [1.0, 0.8, 0.5, 0.05, 0.02];
+
+    #[test]
+    fn a_rounded_card_paints_its_life_rule_only_between_its_corners() {
+        for theme in [Theme::classic(Mode::Light), Theme::classic(Mode::Dark)] {
+            let radius = theme.geometry.radius.card;
+            let flat = theme.sizes.notification_card_width - 2.0 * radius;
+            assert!(flat * 0.05 < radius, "the short rules are short enough");
+
+            for scale in SCALES {
+                for life in LIVES {
+                    let painted = painted_by_rule(&theme, life, scale);
+                    let left = painted.iter().map(|at| at.0).min();
+                    let right = painted.iter().map(|at| at.0).max();
+                    let (Some(left), Some(right)) = (left, right) else {
+                        panic!("no rule at life {life}, scale {scale}");
+                    };
+
+                    // One physical pixel of rounding either way.
+                    let start = radius * scale;
+                    let end = (radius + flat * life) * scale;
+                    assert!(
+                        (left as f32 - start).abs() <= 1.0,
+                        "life {life}, scale {scale}: the rule starts at {left}, not {start}"
+                    );
+                    assert!(
+                        (right as f32 + 1.0 - end).abs() <= 1.0,
+                        "life {life}, scale {scale}: the rule ends at {right}, not {end}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_rounded_card_paints_nothing_once_its_life_rule_has_run_down() {
+        for theme in [Theme::classic(Mode::Light), Theme::classic(Mode::Dark)] {
+            for scale in SCALES {
+                let painted = painted_by_rule(&theme, 0.0, scale);
+                assert!(
+                    painted.is_empty(),
+                    "scale {scale}: {} pixels",
+                    painted.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_square_card_keeps_its_life_rule_and_track_across_the_full_width() {
+        for theme in [Theme::index(Mode::Light), Theme::index(Mode::Dark)] {
+            for scale in SCALES {
+                let width = draw_card(&theme, None, scale).width;
+                for life in [1.0, 0.5, 0.0] {
+                    let painted = painted_by_rule(&theme, life, scale);
+                    assert_eq!(painted.iter().map(|at| at.0).min(), Some(0));
+                    assert_eq!(painted.iter().map(|at| at.0).max(), Some(width - 1));
+                }
+            }
+        }
     }
 }

@@ -18,11 +18,12 @@ saola-notifications," below.
 In use: the maintainer runs it on a real niri session in place of mako. All
 planned features work: the freedesktop notification daemon, the toast stack,
 the notification centre, and a bridge that turns saola-capture signals into
-native toasts and turns on do-not-disturb during a recording. History exists
-in memory only. A restart clears it. See the
-[releases page](https://github.com/JorDunn/ratatoskr/releases) for versions.
-The user interface follows the [Saola style
-guide](docs/SAOLA-STYLE-GUIDE.md); no one has measured the result against it.
+native toasts and turns on do-not-disturb during a recording. History is kept
+on disk and is still there after a restart; see "What is stored," below. See the
+[releases page](https://github.com/MidgardDesktop/ratatoskr/releases) for versions.
+The user interface follows the
+[Midgard style guide](https://github.com/MidgardDesktop/libmidgard/blob/libmidgard-v2.4.0/design/MIDGARD-STYLE-GUIDE.md);
+no one has measured the result against it.
 [PLAN.md](PLAN.md) has the staged build plan. [AGENTS.md](AGENTS.md) has agent
 conventions. [docs/REVIEW-v0.1.md](docs/REVIEW-v0.1.md) has the version 0.1
 review.
@@ -37,6 +38,9 @@ cargo build --release
 Standard `cargo build`/`cargo test`/`cargo clippy --all-targets -- -D
 warnings`/`cargo fmt --check` — see [AGENTS.md](AGENTS.md)'s Commands
 section for the full verify sequence CI runs.
+
+The build needs a C compiler (`cc`): SQLite is compiled from source into the
+program. The system does not need SQLite.
 
 ## Running
 
@@ -64,7 +68,8 @@ extra step.
 ### Moving from saola-notifications
 
 Nothing here reads the old names or turns off the old unit. Do these steps by
-hand, once. `notifications.toml` keeps its name, place and settings.
+hand, once. The settings have moved since: see "Moving from
+notifications.toml," below.
 
 1. Turn off the old unit. This also stops the old daemon, which would
    otherwise keep `org.freedesktop.Notifications` for itself:
@@ -108,6 +113,7 @@ one shared D-Bus session bus:
 ```bash
 niri &                                  # a niri window opens; its own log names its Wayland socket
 export WAYLAND_DISPLAY=wayland-2        # whatever that log printed
+export MIDGARD_STATE_DIR=$(mktemp -d)   # not your real history
 dbus-run-session -- bash -c '
   ./target/release/ratatoskr &
   notify-send "Hello" "A test notification"
@@ -119,49 +125,184 @@ dbus-run-session -- bash -c '
 not show what, if anything, the surface draws. See "A known
 limitation," below.
 
+## Theme
+
+Toasts and the notification centre follow the Midgard theme and light or dark
+mode. Choose them in `~/.config/midgard/theme.toml` (see the style guide,
+"Configuration"). A change applies while the daemon runs. One exception: a
+theme with another font family needs a restart, because the default font is
+set once at start-up. A theme that cannot be loaded leaves the running theme
+in place and writes one warning to the log. Without a `theme.toml`, the theme
+is Index.
+
+## Toasts and the notification centre
+
+Toasts are hidden while the notification centre is open, because both use the
+same corner of the screen. The centre lists the notifications in the
+meantime. Toasts are also hidden while Midgard's capture app records the
+screen, so that they are not in the recording. The capture app reports a
+recording only after it has started, so the first frames can still show a
+toast.
+
+An app can update a notification while popups are hidden or do not disturb
+is on. A toast that is still in the stack takes the new content and starts
+its countdown again. A toast that has already left does not come back.
+
+A toast's countdown keeps running while it is hidden. When the centre is
+closed and no recording runs, the toasts that are left are shown again. An
+urgent toast stays until you dismiss it, unless newer toasts take its place
+in the stack.
+
 ## Configuring
 
-`notifications.toml`. The daemon reads this file by hand, key by key —
-never through Rust's `#[derive(Deserialize)]`. One bad setting drops to
-its own default and prints one warning; every other setting in the
-file still applies. A missing file gives every default with no warning.
-A file the parser cannot read at all gives every default with one
-warning. A bad config never stops the daemon from starting.
+The settings are the `[notifications]` table of
+`~/.config/midgard/config.toml`. All Midgard apps share that file, and each
+reads its own table.
 
-**Resolution chain** (first match wins; an environment variable set to the
-empty string counts as unset):
+**Where the file is** (the first file that exists is read; files are not
+merged):
 
-1. `$SAOLA_CONFIG_DIR`
-2. `$XDG_CONFIG_HOME/saola`
-3. `~/.config/saola`
+1. `config.toml` in the Midgard config folder: `$MIDGARD_CONFIG_DIR`, else
+   `$XDG_CONFIG_HOME/midgard`, else `~/.config/midgard`.
+2. `midgard/config.toml` in each folder of `$XDG_CONFIG_DIRS` (default
+   `/etc/xdg`).
 
-The path resolved this way, plus `notifications.toml`, names the file.
+`theme.toml` is in the same folder.
 
 ### Schema
 
-The daemon watches the config directory while it runs. Edit
-`notifications.toml`, and the change takes effect at once, with no
-restart. An edit the parser cannot read gives one warning and changes
-nothing — the daemon keeps the config it had before the edit.
-
 ```toml
-# Do not disturb by default at startup (toggle at runtime from the
-# notification centre or the control D-Bus interface).
+[notifications]
+# Do not disturb at start-up (toggle at runtime from the notification centre
+# or the control D-Bus interface). An edit applies at the next start.
 dnd-default = false
 
-# Maximum number of notifications kept in the in-memory history. Oldest
-# entries drop first once the cap is reached.
+# Maximum number of notifications kept in history, from 0 (no history, and
+# what is stored on disk is deleted) to 1000. Oldest entries drop first once
+# the cap is reached. A higher number is reduced to 1000, with a warning.
 history-cap = 100
 
 # Let a critical-urgency notification show as a toast even while manual
-# do-not-disturb is on. Never applies to auto-DND while saola-capture is
-# recording — a critical toast is never burned into a screencast.
+# do-not-disturb is on. Never applies to auto-DND while Midgard's capture
+# app is recording the screen. Other screen recorders and screen sharing
+# are not detected, so a critical toast shows in them.
 critical-bypasses-dnd = true
 
-# Reserved for a future release — per-app notification rules are not read
-# yet.
-# [apps]
+# [notifications.apps] is reserved for per-app rules and is ignored for now.
 ```
+
+### Settings page
+
+The app ships a settings page file, `contrib/pages/notifications.toml`.
+[ivaldi](https://github.com/MidgardDesktop/ivaldi), the Midgard settings app,
+reads it and draws a "Notifications" page for the three settings above. The
+Arch package installs it as `/usr/share/midgard/pages/notifications.toml`. If
+you installed by hand, copy it to `~/.local/share/midgard/pages/`. `ivaldi`
+looks for page files when it starts.
+
+After a change to the file, check it with an `ivaldi` that has page files:
+
+```bash
+ivaldi check-page contrib/pages/notifications.toml
+```
+
+`cargo test` checks that its keys, ranges and defaults are the ones the daemon
+uses.
+
+### History limits
+
+History has two firm limits:
+
+- It never holds more than 1,000 notifications. `history-cap` sets a lower
+  number.
+- It drops notifications older than 30 days. It does this at start-up and when
+  a new notification arrives, not on a timer, so an idle daemon may hold an old
+  entry until then.
+
+A lower `history-cap` saved while the daemon runs drops the oldest entries at
+once. `0` empties history.
+
+### What is stored
+
+History is saved on disk, so the notification centre still shows it after a
+restart of the daemon or the computer.
+
+- **What:** the app name, title, body, urgency and arrival time of each
+  notification in history. This is the text as the app sent it, without
+  encryption, and it can be private. Pictures and buttons are not stored, so a
+  restored notification shows neither. A notification that its app marks as
+  transient (a volume change, for example) is never stored; the centre shows it
+  until the daemon stops.
+- **Where:** `ratatoskr/state.db` in the Midgard state folder:
+  `$MIDGARD_STATE_DIR`, else `$XDG_STATE_HOME/midgard`, else
+  `~/.local/state/midgard`. Only your user can read the folder.
+- **For how long:** as long as it is in history (see "History limits," above).
+- **How to clear it:** use "Clear all" in the notification centre, or call
+  `DismissAll()`. To delete one notification, click it in the centre. Deleted
+  text is overwritten in the files, not only marked as deleted. Text that an
+  app replaced with an update can stay in `state.db-wal` until the next
+  notification is deleted or the daemon starts again.
+- **How to turn it off:** set `history-cap = 0`. This deletes what is stored,
+  at once or at the next start, and the centre then stays empty. There is no
+  setting that keeps history in memory only.
+
+  **Check the log after you edit `config.toml`.** A `history-cap` that is not
+  a valid number counts as the default, 100, and so does the whole file when it
+  has a syntax error at start-up, also one in another app's table. With `0`
+  set, notifications are then stored again. With a cap above 100 set, all but
+  the newest 100 are deleted for good. The daemon logs a warning.
+
+If a change cannot be written (the disk is full, or another program holds the
+database), the daemon logs a warning and tries again: with the next change, and
+once a minute until it works. If it stops before that, the change is lost. A
+notification you deleted is then still on disk, and is back in the centre at
+the next start.
+
+When the daemon is asked to stop (`systemctl --user stop`, logout, or Ctrl+C),
+it takes no more notifications, handles those it has accepted and writes the
+history to disk first. This takes 10 seconds at most. A second stop signal
+ends it at once. `kill -9`, a crash of the machine or a power cut can still
+lose the last changes.
+
+If the database cannot be used, the daemon logs one warning and keeps history
+in memory until it stops. A damaged database is moved to
+`state-damaged-1.db` (or the next free number) in the same folder, and a new
+one is made. The daemon never deletes that file, and clearing history does not
+change it. Delete it by hand.
+
+The daemon's log is separate: it has the app name of each notification, never
+its title or body. Versions up to 0.3.1 also wrote each title to the system
+journal. This change does not remove those lines, and neither does clearing
+history.
+
+### Changes and mistakes
+
+The daemon watches the file while it runs. Save it, and `history-cap` and
+`critical-bypasses-dnd` apply with no restart.
+
+- A bad value falls back to its own default, with one warning. The other
+  settings still apply.
+- No file, or no `[notifications]` table, gives every default with no warning.
+- A file that is not valid TOML gives one warning. At start-up the daemon uses
+  the defaults. A running daemon keeps the settings it has.
+
+A warning is logged once, not on every save. A bad config never stops the
+daemon from starting.
+
+### Moving from notifications.toml
+
+`notifications.toml` is no longer read. Do these steps once:
+
+1. Find your old file: `$SAOLA_CONFIG_DIR/notifications.toml`, else
+   `$XDG_CONFIG_HOME/saola/notifications.toml`, else
+   `~/.config/saola/notifications.toml`.
+2. Add a `[notifications]` table to `~/.config/midgard/config.toml`, and copy
+   your lines under it. The key names are the same. An `[apps]` table becomes
+   `[notifications.apps]`.
+3. Delete `notifications.toml`. While it exists, the daemon logs one line
+   about it at start-up. The daemon never changes or deletes it.
+4. If you set `$SAOLA_CONFIG_DIR`, set `$MIDGARD_CONFIG_DIR` in its place. It
+   also moves the theme files: `theme.toml` is read from that folder.
 
 ## Architecture, for contributors
 
@@ -251,7 +392,9 @@ The daemon controls this interface at the object path
 Each dismissal through this interface sends a `NotificationClosed(id, 2)`
 signal from `org.freedesktop.Notifications`. This interface sends one
 signal for each notification it removes. The value `2` in this signal
-shows that an operator asked to dismiss the notification.
+shows that an operator asked to dismiss the notification. A notification
+restored from an earlier run gets no signal, because its `id` is no longer in
+use. `DismissAll()` removes such notifications too. `Dismiss` cannot name one.
 
 **Properties**
 
@@ -263,7 +406,10 @@ at each time its value changes.
   History holds at most `history-cap` notifications (see Schema, above).
   When history holds `history-cap` notifications, one saved notification
   drops out each time a new notification comes in. Then this number stops
-  rising.
+  rising. The number includes notifications restored from earlier runs, so it
+  can go up soon after start-up with no new notification. It can also go down
+  with no dismissal: when notifications older than 30 days are dropped, or
+  when a lower `history-cap` is saved.
 - `DndActive: b` — This property is `true` when do-not-disturb applies at
   this time, from `DndManual` or from an active saola-capture recording.
 - `DndManual: b` — This property is `true` when an operator sets

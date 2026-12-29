@@ -1,0 +1,48 @@
+# The settings page of the notification daemon. `ivaldi`, the Midgard settings
+# app, draws it. The format is docs/PAGE-FORMAT.md in MidgardDesktop/ivaldi.
+# A test in src/config.rs keeps the keys, ranges and defaults in step with the
+# code.
+
+schema = 1
+title = "Notifications"
+table = "notifications"
+keywords = ["do not disturb", "dnd", "history", "toast", "popup", "critical"]
+
+[[section]]
+title = "Do not disturb"
+
+[[section.control]]
+type = "toggle"
+key = "dnd-default"
+label = "Do not disturb at start-up"
+help = """\
+    Turns do not disturb on when the notification service starts. \
+    A change applies at the next start. \
+    To turn it on or off now, use the notification centre."""
+default = false
+
+[[section.control]]
+type = "toggle"
+key = "critical-bypasses-dnd"
+label = "Show critical notifications during do not disturb"
+help = """\
+    A critical notification still shows as a popup while do not disturb is on. \
+    While Midgard's capture app records the screen, popups are hidden, \
+    but the first frames can still show one. \
+    Other screen recorders and screen sharing are not detected."""
+default = true
+
+[[section]]
+title = "History"
+
+[[section.control]]
+type = "integer"
+key = "history-cap"
+label = "Notifications kept in history"
+help = """\
+    The oldest are deleted first, at once when you lower the number. \
+    0 keeps no history and deletes the stored history."""
+min = 0
+max = 1000
+step = 10
+default = 100

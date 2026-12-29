@@ -1,4 +1,18 @@
-# Upstream saola-theme debt
+# Upstream theme debt
+
+Since 2026-12-25 the theme library is `libmidgard`; AGENTS.md has the
+theme-gap protocol. Everything from "Upstream saola-theme debt" down is the
+history of the `saola-theme` pin, whose gaps are all closed.
+
+## Open against libmidgard
+
+| Date | Gap | Local workaround |
+|---|---|---|
+| 2026-12-25 | No public helper applies `motifs.label_case` to a label without `widget::section_label`'s own padding, which does not fit a bar row. | `modules/centre.rs::header_row` picks the written or the upper-case title from `theme.motifs.label_case`. |
+| 2026-12-28 | `style::notification::life_rule` does not fit a card with round corners: it draws a full-width strip and always paints its track. An iced container clips to a rectangle, so in Classic the strip shows outside the bottom corners, and the track adds to the pale line where the time has run out (the outline gap below is the other cause). Wanted: the style guide's answer for the life rule on a rounded card, and a helper that carries it. | `modules/toast.rs::life_rule` pads the rule by `geometry.radius.card` on each side and, when that radius is not zero, makes the helper's track transparent. |
+| 2026-12-28 | With `outline = "none"`, `style::elevation_outline` still gives a border `stroke.hairline` wide, in a transparent colour (v2.4.0, and still in v2.6.0). The `wgpu` renderer mixes a quad's outermost pixel into the border colour, so a 1 px hole runs round the surface and the desktop shows through as a pale line. The software renderer does not draw it. Seen on the Classic notification card and, through `container::popover`, on the notification centre's panel. Wanted: width 0 when the theme has no outline. | `surface.rs::without_empty_outline` sets the border width to 0 when the theme's outline is transparent. It has two call sites to remove once libmidgard is fixed: `modules/toast.rs::card_style` (the normal card) and `modules/centre.rs::panel_style` (the centre's panel). |
+
+# Upstream saola-theme debt (history)
 
 Gaps between what `ratatoskr` needs from `saola-theme` and what
 the pinned tag currently ships. AGENTS.md's theme-gap protocol forbids

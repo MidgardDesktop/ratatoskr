@@ -14,7 +14,7 @@
 //! because a `process::exit` from inside a stream tears the process down
 //! mid-frame instead of letting iced's own event loop shut down cleanly.
 //! [`serve`] is this module's only entry point; [`emit_notification_closed`],
-//! [`emit_action_invoked`] (Stage 6) and [`sync_control_state`] (Stage 9) are
+//! [`emit_action_invoked`] (Stage 6) and [`announce_control_state`] (Stage 9) are
 //! its only exits.
 //!
 //! # Serving vs. proxying (teaching note, same split as
@@ -189,9 +189,10 @@ fn capabilities() -> Vec<&'static str> {
 /// Every variant carries exactly the arguments its served method received
 /// — nothing is interpreted here (Stage 4's `store.rs` owns hint parsing,
 /// urgency, image decode, and markup stripping; this stage only logs and
-/// forwards). `#[derive(Debug)]` is what lets `main.rs`'s drain loop log
-/// each event with `tracing::info!(?event, ..)` without every future stage
-/// having to write its own `Display`.
+/// forwards).
+///
+/// Never log a whole event: its `Debug` output has the title and body of a
+/// notification, which clearing history must be able to remove.
 ///
 /// Stages 3 and 4 carried a `#[allow(dead_code)]` here, because every field
 /// was *constructed* by a served method and never *read* (the Stage 3 drain
@@ -292,11 +293,12 @@ impl NotificationsService {
             self.next_id.allocate()
         };
 
+        // Never the title or the body: the journal keeps this line after the
+        // notification is cleared from history.
         tracing::info!(
             id,
             replaces_id,
             app_name = %app_name,
-            summary = %summary,
             hint_count = hints.len(),
             "org.freedesktop.Notifications: Notify"
         );
@@ -414,12 +416,12 @@ impl NotificationsService {
 // borrow `main.rs`'s `Daemon` (it runs on the zbus object server, dispatched
 // from wherever a bus call arrives), so the two sides share a small
 // `Arc<Mutex<_>>` snapshot instead — `Daemon::sync_control_state` writes it
-// every time the daemon's own state changes, and the property getters below
-// only ever read it. Four plain fields behind one lock, not four atomics,
-// because every write updates all four together (see
-// `Daemon::control_state_snapshot`) and a torn read across four independent
-// atomics could hand a caller a `DndActive` computed against a `DndManual`
-// from a different moment.
+// (through [`store_control_state`]) every time the daemon's own state changes,
+// and the property getters below only ever read it. Four plain fields behind
+// one lock, not four atomics, because every write updates all four together
+// (see `Daemon::control_state_snapshot`) and a torn read across four
+// independent atomics could hand a caller a `DndActive` computed against a
+// `DndManual` from a different moment.
 // ============================================================================
 
 /// A frozen instant of `io.nodetwo.Midgard.Notifications1`'s four properties.
@@ -437,7 +439,7 @@ pub struct ControlState {
 }
 
 /// One of the four `io.nodetwo.Midgard.Notifications1` properties, named so
-/// [`sync_control_state`] can dispatch to the right zbus-generated
+/// [`announce_control_state`] can dispatch to the right zbus-generated
 /// `<property>_changed` method without stringly-typed matching on the
 /// property's wire name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -473,7 +475,7 @@ impl ControlState {
 }
 
 /// The snapshot [`ControlService`]'s property getters read and
-/// [`sync_control_state`] writes. `Arc<Mutex<_>>` rather than a bare
+/// [`store_control_state`] writes. `Arc<Mutex<_>>` rather than a bare
 /// `ControlState` because the two sides run on different tasks (the zbus
 /// dispatch loop reading, `main.rs`'s `update` writing) with no `&mut`
 /// relationship between them — the same reason `dbus.rs`'s served methods
@@ -493,54 +495,60 @@ fn read_control_state(state: &SharedControlState) -> ControlState {
     }
 }
 
-/// Writes `new` into `state` and emits `PropertiesChanged` for whichever of
-/// the four properties actually differ from what was there before —
-/// PLAN.md Stage 9's "only emit when the value actually changed" rule, via
-/// [`ControlState::changed`].
+/// Writes `new` into `state` and returns which of the four properties differ
+/// from what was there before, so that only those are announced (PLAN.md
+/// Stage 9's "only emit when the value actually changed" rule).
+///
+/// Call this from `update`, never from a task: `update` handles one message at
+/// a time, so snapshots are stored in the order they were taken. Tasks run at
+/// the same time and could store an older one last. The lock is only ever held
+/// to copy the four fields, so `update` does not wait on it.
+pub fn store_control_state(state: &SharedControlState, new: ControlState) -> Vec<ControlProperty> {
+    let mut guard = match state.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let changed = guard.changed(&new);
+    *guard = new;
+    changed
+}
+
+/// Emits `PropertiesChanged` for each property in `changed`, with the value
+/// stored at the time of sending.
 ///
 /// # Why this needs the connection, not just the state (teaching note)
 ///
-/// Writing `new` into `state` is enough for the *next* `get-property` call
-/// to see it — [`ControlService`]'s getters read straight through the
-/// `Mutex`. But an already-subscribed caller (`busctl --user monitor`, the
-/// saola-panel indicator) only learns about a change that already happened
-/// via the `PropertiesChanged` *signal*, which has to be emitted by
-/// something holding a `SignalEmitter` for [`CONTROL_OBJECT_PATH`] — the
-/// same "no emitter outside a served method" gap [`emit_notification_closed`]
-/// exists to close, applied to properties instead of a plain signal.
-/// `connection.object_server().interface::<_, ControlService>(path)` is how
-/// a caller outside the interface's own methods gets at that emitter (via
-/// `InterfaceRef`), exactly the pattern zbus's own `issue_310` regression
-/// test uses. Each zbus-generated `<property>_changed` call re-reads its
-/// property's getter internally, which is why `state` is written *first* —
-/// otherwise the signal would carry the stale value.
-pub async fn sync_control_state(
+/// [`store_control_state`] is enough for the *next* `get-property` call to see
+/// a change — [`ControlService`]'s getters read straight through the `Mutex`.
+/// But an already-subscribed caller (`busctl --user monitor`, the panel
+/// indicator) only learns about it via the `PropertiesChanged` *signal*, which
+/// has to be emitted by something holding a `SignalEmitter` for
+/// [`CONTROL_OBJECT_PATH`] — the same "no emitter outside a served method" gap
+/// [`emit_notification_closed`] exists to close, applied to properties instead
+/// of a plain signal. `connection.object_server().interface::<_,
+/// ControlService>(path)` is how a caller outside the interface's own methods
+/// gets at that emitter (via `InterfaceRef`).
+///
+/// # Why it takes the interface mutably
+///
+/// Each zbus-generated `<property>_changed` call reads the property's getter
+/// and then sends. Two calls at the same time could read old then new, but
+/// send new then old. `get_mut` gives one caller at a time the interface, so
+/// signals go out in the order their values were read, and the last one holds
+/// the newest value.
+pub async fn announce_control_state(
     connection: &Connection,
-    state: &SharedControlState,
-    new: ControlState,
-) -> zbus::Result<Vec<ControlProperty>> {
-    let changed = {
-        let mut guard = match state.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let changed = guard.changed(&new);
-        *guard = new;
-        changed
-    };
-
-    if changed.is_empty() {
-        return Ok(changed);
-    }
-
+    changed: &[ControlProperty],
+) -> zbus::Result<()> {
     let iface_ref = connection
         .object_server()
         .interface::<_, ControlService>(CONTROL_OBJECT_PATH)
         .await?;
-    let iface = iface_ref.get().await;
+    // `get_mut`, not `get`: see above.
+    let iface = iface_ref.get_mut().await;
     let emitter = iface_ref.signal_emitter();
 
-    for property in &changed {
+    for property in changed {
         match property {
             ControlProperty::NotificationCount => {
                 iface.notification_count_changed(emitter).await?;
@@ -551,7 +559,7 @@ pub async fn sync_control_state(
         }
     }
 
-    Ok(changed)
+    Ok(())
 }
 
 // ============================================================================
@@ -619,10 +627,10 @@ impl ControlService {
         self.forward(DaemonEvent::Dismiss { id }, "Dismiss");
     }
 
-    /// History length — the same list the notification centre shows,
-    /// capped at `notifications.toml`'s `history-cap`. See README.md's
-    /// frozen-contract section for why this and not the live toast-stack
-    /// count is what the panel badge reflects.
+    /// History length — the same list the notification centre shows, with
+    /// the entries restored from earlier runs, capped at the `history-cap`
+    /// setting. See README.md's frozen-contract section for why this and not
+    /// the live toast-stack count is what the panel badge reflects.
     #[zbus(property)]
     fn notification_count(&self) -> u32 {
         read_control_state(&self.state).notification_count
@@ -777,7 +785,7 @@ pub enum ServeOutcome {
     /// interface and everything built on it in later stages work either way.
     /// `control_state` is the live snapshot [`ControlService`]'s property
     /// getters read; `main.rs` keeps it and writes every change through
-    /// [`sync_control_state`].
+    /// [`store_control_state`].
     Serving {
         notifications_owned: bool,
         control_state: SharedControlState,
@@ -873,6 +881,19 @@ pub async fn serve(
     }
 }
 
+/// Gives up both names, so that no new call arrives while the daemon stops. A
+/// caller is then told that there is no service, and does not get an id for a
+/// notification that would be lost.
+pub async fn release_names(connection: &Connection) {
+    for name in [NOTIFICATIONS_SERVICE_NAME, CONTROL_SERVICE_NAME] {
+        // An error leaves nothing to do: the end of the process gives the
+        // name up too.
+        if let Err(err) = connection.release_name(name).await {
+            tracing::debug!(name, error = %err, "ratatoskr: could not release the name");
+        }
+    }
+}
+
 /// Emits `NotificationClosed(id, reason)` on
 /// `org.freedesktop.Notifications` from *outside* a served method.
 ///
@@ -921,6 +942,37 @@ pub async fn emit_action_invoked(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced::futures::StreamExt;
+    use std::time::Duration;
+
+    #[test]
+    fn a_notify_call_logs_neither_title_nor_body() {
+        let (events, mut inbox) = mpsc::channel(1);
+        let service = NotificationsService {
+            next_id: IdAllocator::new(),
+            events,
+        };
+        let hints = HashMap::from([("urgency".to_string(), owned(Value::U8(1)))]);
+
+        let log = crate::tests::logged_by(tracing::Level::TRACE, || {
+            iced::futures::executor::block_on(service.notify(
+                "mail".to_string(),
+                0,
+                String::new(),
+                "QUOKKA-TITLE".to_string(),
+                "QUOKKA-BODY".to_string(),
+                Vec::new(),
+                hints,
+                -1,
+            ));
+        });
+
+        assert!(inbox.try_recv().is_ok(), "the call was forwarded");
+        for kept in ["Notify", "id=1", "replaces_id=0", "mail", "hint_count=1"] {
+            assert!(log.contains(kept), "{kept} is missing: {log}");
+        }
+        assert!(!log.contains("QUOKKA"), "{log}");
+    }
 
     #[test]
     fn allocate_starts_at_one_and_increments() {
@@ -1161,5 +1213,97 @@ mod tests {
                 centre_open: true,
             }
         );
+    }
+
+    /// Two ends of a private connection, so signals can be read back without a
+    /// bus. The first end serves the control interface.
+    async fn control_peers(state: &SharedControlState) -> (Connection, Connection) {
+        let (server, client) = tokio::net::UnixStream::pair().expect("socket pair");
+        let (events, _) = mpsc::channel(1);
+        let service = ControlService {
+            events,
+            state: state.clone(),
+        };
+        let server = zbus::connection::Builder::unix_stream(server)
+            .server(zbus::Guid::generate())
+            .expect("guid")
+            .p2p()
+            .serve_at(CONTROL_OBJECT_PATH, service)
+            .expect("serve")
+            .build();
+        let client = zbus::connection::Builder::unix_stream(client).p2p().build();
+        tokio::try_join!(server, client).expect("connect")
+    }
+
+    fn with_count(notification_count: u32) -> ControlState {
+        ControlState {
+            notification_count,
+            ..ControlState::default()
+        }
+    }
+
+    /// The `NotificationCount` carried by the next signal.
+    async fn next_count(signals: &mut zbus::MessageStream) -> u32 {
+        let message = tokio::time::timeout(Duration::from_secs(10), signals.next())
+            .await
+            .expect("a signal in time")
+            .expect("an open connection")
+            .expect("a readable message");
+        let (_, changed, _): (String, HashMap<String, OwnedValue>, Vec<String>) = message
+            .body()
+            .deserialize()
+            .expect("PropertiesChanged body");
+        u32::try_from(&changed["NotificationCount"]).expect("a count")
+    }
+
+    #[tokio::test]
+    async fn signals_sent_out_of_order_still_carry_the_newest_value() {
+        let state = SharedControlState::default();
+        let (server, client) = control_peers(&state).await;
+        let mut signals = zbus::MessageStream::from(&client);
+
+        let older = store_control_state(&state, with_count(1));
+        let newer = store_control_state(&state, with_count(4));
+        announce_control_state(&server, &newer)
+            .await
+            .expect("announce");
+        announce_control_state(&server, &older)
+            .await
+            .expect("announce");
+
+        assert_eq!(read_control_state(&state), with_count(4));
+        assert_eq!(next_count(&mut signals).await, 4);
+        assert_eq!(next_count(&mut signals).await, 4);
+    }
+
+    /// A signal reads its value and then sends it. Announcements that overlap
+    /// could send an older value last, so each one needs the interface alone.
+    #[tokio::test]
+    async fn an_announcement_waits_until_it_has_the_interface_alone() {
+        let state = SharedControlState::default();
+        let (server, _client) = control_peers(&state).await;
+        let interface = server
+            .object_server()
+            .interface::<_, ControlService>(CONTROL_OBJECT_PATH)
+            .await
+            .expect("interface");
+        let changed = [ControlProperty::NotificationCount];
+
+        let other = interface.get().await;
+        let early = tokio::time::timeout(
+            Duration::from_millis(200),
+            announce_control_state(&server, &changed),
+        )
+        .await;
+        assert!(early.is_err(), "announced while the interface was in use");
+
+        drop(other);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            announce_control_state(&server, &changed),
+        )
+        .await
+        .expect("announced in time")
+        .expect("announce");
     }
 }

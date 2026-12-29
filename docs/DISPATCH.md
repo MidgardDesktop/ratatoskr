@@ -5,9 +5,9 @@ lives in the `github-orchestrator` skill; keep only this repo's facts here.
 
 ## Board
 
--   Owner: JorDunn
--   Project: 2
--   Repo: JorDunn/ratatoskr
+-   Owner: MidgardDesktop
+-   Project: 1
+-   Repo: MidgardDesktop/ratatoskr
 -   Promotion: epic
 -   Waiting: #14
 

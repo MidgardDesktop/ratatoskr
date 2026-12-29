@@ -8,8 +8,8 @@ three surfaces of responsibility: the freedesktop notification **daemon**
 (`org.freedesktop.Notifications`), the **toast** popup stack, and the
 **notification centre**. Every sibling repo reserves this slot explicitly —
 saola-capture ships an interim toast renderer waiting to be handed over,
-and saola-theme already carries the notification card styles, motion
-helpers, and tokens.
+and `libmidgard` carries the notification card styles, motion helpers, and
+tokens.
 
 **Keep this file current.** Every PLAN.md stage that changes commands,
 architecture, dependencies, or conventions updates this file in the same
@@ -17,8 +17,41 @@ stage and says so in its handoff. A stale AGENTS.md is a bug.
 
 > Status: **v0.1 feature-complete, reviewed.**
 >
+> **2026-12-25 — settings moved to the shared Midgard config file**
+> (MidgardDesktop/ratatoskr#16, breaking). They are the `[notifications]` table of
+> `~/.config/midgard/config.toml`; `notifications.toml` is no longer read,
+> and `src/config_watch.rs` and the direct `inotify` dependency are gone.
+> Older entries below describe the old file.
+>
+> **2026-12-25 — history is kept on disk** (MidgardDesktop/ratatoskr#18), in
+> `~/.local/state/midgard/ratatoskr/state.db`, through the `state` feature of
+> `midgard-config`. See "History on disk" under Architecture. No one has
+> checked a centre with restored entries on a real screen yet.
+>
+> Work is tracked as GitHub issues in MidgardDesktop/ratatoskr, with this repo's
+> settings (board, branches, gate, what needs Jordan) in `docs/DISPATCH.md`.
+> PLAN.md is the v0.1 build plan; its binding sections still hold.
+>
+> **2026-12-28 — history is saved before a stop**
+> (MidgardDesktop/ratatoskr#57). SIGTERM and SIGINT are caught, and what was
+> accepted is handled and written first. See "History on disk". No one has
+> stopped the running daemon with this change yet.
+>
+> **2026-12-25 — the theme is live `libmidgard`**
+> (MidgardDesktop/ratatoskr#15). `saola-theme` is gone; `libmidgard-v2.4.0` with the
+> `live` feature takes its place. `Daemon` holds an `Arc<Theme>` from
+> `midgard::live::initial()` and follows `midgard::live::subscription()`, so
+> toasts and the centre restyle when `~/.config/midgard/theme.toml` or the
+> system color scheme changes. A changed theme rebuilds `store::Limits` and
+> resyncs both surfaces (text sizes change card heights); an equal one does
+> nothing; a refused one keeps the running theme and logs a warning. The
+> default font is set once at start-up, so another font family needs a
+> restart. The default theme is now Index, not the old look (which is
+> Classic). The vendored style guide is deleted; dated entries below use its
+> section numbers. No one has checked the themes on a real screen yet.
+>
 > **2026-12-25 — the app is now `ratatoskr`**, with `midgard-notifications`
-> as an alias (JorDunn/saola-notifications#5). The systemd user unit is
+> as an alias (MidgardDesktop/ratatoskr#5). The systemd user unit is
 > `midgard-notifications.service` and starts `/usr/bin/ratatoskr`. Release
 > tags are `v<version>`; the old `saola-notifications-v*` tags stay, and
 > `release-plz.yml` carried a bridge between the two until v0.3.0 was out;
@@ -34,12 +67,12 @@ stage and says so in its handoff. A stale AGENTS.md is a bug.
 > everything seems to work. No one has measured it against the style guide.
 >
 > **2026-12-25 — the D-Bus names moved to the Midgard names**
-> (JorDunn/saola-notifications#4, approved by Jordan):
+> (MidgardDesktop/ratatoskr#4, approved by Jordan):
 > `io.saola.Notifications1` is now `io.nodetwo.Midgard.Notifications1`, and
 > the consumed `io.saola.Capture1` is now `io.nodetwo.Midgard.Capture1`, with
 > object paths to match. There is no fallback to the old names. Release and
-> install this together with JorDunn/saola-capture#2 and
-> JorDunn/saola-panel#27. `org.freedesktop.Notifications` is unchanged.
+> install this together with MidgardDesktop/skuggsja#2 and
+> MidgardDesktop/hlidskjalf#27. `org.freedesktop.Notifications` is unchanged.
 >
 > **2026-09-06 — the theme pin is `saola-theme-v0.15.0`.** That tag closes
 > all nine gaps `docs/UPSTREAM-THEME-DEBT.md` recorded against v0.13.0, and
@@ -83,7 +116,7 @@ stage and says so in its handoff. A stale AGENTS.md is a bug.
 > (see the entry above).
 >
 > **Stage 9 done — the control interface finished.**
-> `src/modules/centre.rs` is style guide §6's centre: 460 px
+> `src/modules/centre.rs` is the style guide's notification centre: 460 px
 > (`sizes.notification_centre_width`), anchored 72 px from the top and 26 px
 > from the right, history grouped by application into collapsible groups
 > (the theme's own `widget::group_header`, count chip included), a
@@ -144,8 +177,9 @@ stage and says so in its handoff. A stale AGENTS.md is a bug.
 > `main.rs` on `Message::BusReady`; `ControlService`'s property getters only
 > ever read it, `Daemon::sync_control_state` is the only writer.
 > `dbus::ControlState::changed` is the pure diff (unit-tested) that decides
-> which properties actually changed since the last write; `dbus::
-> sync_control_state` writes the new snapshot then calls the zbus-generated
+> which properties actually changed since the last write;
+> `dbus::store_control_state` writes the new snapshot in `update`, then
+> `dbus::announce_control_state`, in a task, calls the zbus-generated
 > `<property>_changed(emitter)` once per changed property, via
 > `connection.object_server().interface::<_, ControlService>(path)` (the
 > same `InterfaceRef` pattern zbus's own `issue_310` regression test uses —
@@ -190,6 +224,8 @@ export NIRI_SOCKET=/run/user/1000/niri.wayland-2.<pid>.sock   # for `niri msg`
 dbus-run-session -- bash -c '…'          # mako owns org.freedesktop.Notifications on
                                          # the real bus, so the daemon AND notify-send
                                          # must share one disposable bus
+                                         # also set MIDGARD_STATE_DIR and MIDGARD_CONFIG_DIR
+                                         # to temporary folders, or it uses the real history
 niri msg layers                          # the only introspection that lists layer surfaces
 grim shot.png                            # composited output of the nested compositor
 ```
@@ -218,15 +254,34 @@ session. Surfaces do draw on one (confirmed by Jordan, 2026-12-25).
   booting with ZERO surfaces, spawning them on demand (model on
   saola-capture's `src/main.rs`). One tokio runtime shared by iced and
   zbus (`zbus` with `default-features = false, features = ["tokio"]`) —
-  never two runtimes.
+  never two runtimes. The one exception is the thread `midgard-config`
+  watches the config file on (see Conventions). The history thread below and
+  the screen watcher (`src/outputs.rs`) are plain threads without a runtime.
 - **Two surface roles**, both `Layer::Overlay`, exclusive zone 0, anchored
   Top|Right:
-  - `Toasts`: exists only while the stack is non-empty,
-    `KeyboardInteractivity::None`, respawn-to-resize on count change
-    (capture's `sync_toast_surface` pattern).
+  - `Toasts`: exists only while the stack is non-empty, the centre is closed
+    and no recording runs, `KeyboardInteractivity::None`, respawn-to-resize
+    on count change (capture's `sync_toast_surface` pattern). Both surfaces
+    share a corner, so an open centre unmaps the toasts; a recording unmaps
+    them so that they are not recorded. The stack is untouched: clocks keep
+    running, expiry still sends `NotificationClosed(id, 1)`, and what is left
+    is shown when neither reason holds. Every path that opens or closes the
+    centre, or starts or ends a recording, must call `sync_toast_surface`.
+    Unmapping or respawning sends no hover-leave, so that function also
+    releases a hovered card. A card still under the pointer is paused again by
+    the new surface's hover-enter.
+  - **A hover pauses the countdown, not the card's arrival**
+    (`Store::pause_toast`): the entrance plays on, a card that was fading out
+    comes back in full, and a card replaced while paused stands arrived, with
+    no second entrance. A same-app notification takes over the card under a
+    new id, so `Daemon::on_notify` moves the hover to that id.
   - `Centre`: exists only while open, `KeyboardInteractivity::OnDemand`,
-    closes on Escape and focus loss, height hugs content via a pure
+    closes on Escape, focus loss and when the compositor closes it, height hugs content via a pure
     `centre_height(theme, &model)` clamped to `output_height − 98`.
+    The history list is in a `scrollable` only when the content is taller than
+    that clamp. Never decide it from laid-out sizes: at a fractional output
+    scale the viewport can be a little smaller than the surface, and iced
+    shows a scrollbar on any excess.
     That clamp is **measured, never assumed** (Stage 7): `iced_layershell`
     0.19 exposes no output geometry, so the first open of each process
     spawns the centre in `CentreMode::Measure` — anchored Top|Bottom|Right,
@@ -236,6 +291,21 @@ session. Surfaces do draw on one (confirmed by Jordan, 2026-12-25).
     Never invent a fallback screen height; `CentreClamp::Unavailable` (an
     unclamped, possibly overhanging centre) is the documented answer when a
     compositor will not stretch.
+  - **A surface can be closed under us.** `window::Event::Closed` comes for
+    our own removals too, so only the live id counts
+    (`Daemon::on_surface_closed`). A closed toast surface is not asked for
+    again until the next notification, a centre open or a screen removal.
+    `iced_layershell` 0.19 sends nothing for surfaces on a removed screen, so
+    `src/outputs.rs` listens to the Wayland registry itself, on a plain thread
+    without a runtime; each removal closes the centre and respawns the toast
+    surface.
+  - **A surface is bigger than what it draws**, by the reach of the theme's
+    shadow (`src/surface.rs`: `elevation.overlay` for toasts,
+    `elevation.popover` for the centre). The margins shrink by the same
+    amount, so the content stays at `popover_top` and `shell_edge_gap`; the
+    band stops at the screen's edges. The input region is narrowed to the
+    content, so the band takes no clicks. A theme that changes only its
+    shadow respawns the surfaces.
   - **Every model change that touches history must resync the centre**, not
     just the toast stack — a `Notify` lands in history even when DND
     suppresses its toast. `Daemon::on_notify` batches both syncs.
@@ -248,6 +318,46 @@ session. Surfaces do draw on one (confirmed by Jordan, 2026-12-25).
   never answers the bus. Signals are emitted from `update` via
   `Task::future` + the interface's `SignalEmitter` once `BusReady`
   delivers the connection.
+  - Tasks run at the same time, in no set order. Never let one write shared
+    state from a snapshot: `update` stores the control properties itself
+    (`dbus::store_control_state`), and the task only announces them.
+  - `dbus::announce_control_state` holds the interface mutably, so that two
+    announcements cannot send an older value last.
+- **History on disk**: `src/history.rs` has a thread that owns the SQLite
+  database; nothing on the UI thread waits for it.
+  - The store does no I/O. Each method that changes history notes a
+    `store::Change`; `Daemon::update` sends them to the thread after every
+    message. A new way to change history must go through `Store`, and then it
+    reaches the disk by itself.
+  - The database is opened on `Message::BusReady`, which means that the control
+    name is ours. A second instance never opens it.
+  - An entry is named by its `store::EntryKey`. Bus ids start at 1 on each run,
+    so a restored entry has none (`HistoryEntry::bus_id`): no bus id matches
+    it, and removing it emits no `NotificationClosed`.
+  - Transient notifications are never written. Deleted text is overwritten
+    (`secure_delete`, and the write-ahead log is emptied after each removal
+    and after each failed save).
+  - `history::UPGRADES` is permanent: only add steps to its end.
+  - A failed write is never dropped: `history::Waiting` keeps it, and the
+    thread tries again before the next change and once a minute. That is the
+    one timer in this crate's own threads, and it runs only while something is
+    waiting.
+  - Changes that wait together are saved together (one transaction for the
+    removals, one for the saves). An entry that SQLite refuses stays waiting,
+    and the rest of its batch is committed without it.
+  - Dropping `history::History` writes what is waiting, and waits at most 5 s
+    for it. So every way out that unwinds saves the history; `std::process::exit`
+    skips it, and only the stop's own give-up uses that.
+  - SIGTERM and SIGINT (`src/stop.rs`) ask for a stop instead of ending the
+    process. The D-Bus worker (`relay` in `main.rs`) gives up both names,
+    passes on every call it has accepted and then sends `Message::Stop`, which
+    saves and exits. A second signal, or 10 s (`stop::STOP_LIMIT`), ends the
+    process at once. A new source of history changes must be handled before
+    `Message::Stop` in the same way.
+  - Without a usable database, one warning is logged and history stays in
+    memory.
+  - Tests pass a temporary folder as `history::Place`. Never open the real
+    `~/.local/state/midgard`, by hand either: set `MIDGARD_STATE_DIR`.
 - **Name claims**: `RequestNameFlags::DoNotQueue` alone, never
   `ReplaceExisting`. `org.freedesktop.Notifications` taken (mako/dunst
   running) → log and keep running; `io.nodetwo.Midgard.Notifications1` taken →
@@ -263,11 +373,16 @@ session. Surfaces do draw on one (confirmed by Jordan, 2026-12-25).
   `io.nodetwo.Midgard.Capture1` signals. Never change names or semantics
   without Jordan's sign-off.
 - **DND policy**: `effective_dnd = manual || recording`. Critical urgency
-  bypasses manual DND (config-gated) but NEVER recording auto-DND — no
-  toast is ever burned into a screencast. Suppressed notifications still
-  land in history. `recording` turns on for `RecordingStarted` and off for
-  **either** `RecordingFinished` or `Error` (a failed recording emits one or
-  the other, never both — `modules::capture_bridge`'s module doc comment),
+  bypasses manual DND (config-gated) but NEVER recording auto-DND. Toasts
+  already on screen are unmapped when a recording starts (see `Toasts`
+  above). `RecordingStarted` arrives only after the capture app has encoded
+  its first frame, so the first frames can still show a toast. Suppressed
+  notifications still land in history and add nothing to the stack, but a
+  suppressed `replaces_id` update of a toast that is in the stack gives that
+  toast the new content and restarts its clock. `recording` turns on for
+  `RecordingStarted` and off for **either** `RecordingFinished` or `Error`
+  (a failed recording emits one or the other, never both —
+  `modules::capture_bridge`'s module doc comment),
   plus a `NameOwnerChanged` leak guard if `saola-capture` vanishes off the
   bus while it was on.
 
@@ -281,40 +396,69 @@ nests each module's enum. The pattern is documented in saola-panel's
 
 ## Resilience rules (binding)
 
+- No log line holds a notification's title or body, at any level, so never
+  log a whole value that carries them (`DaemonEvent`, `Message`,
+  `Notification`).
 - No panics — no `panic!`/`unwrap`/`expect` on any runtime path.
 - An absent service renders nothing rather than killing the process.
 - Every module maps to a signal, never a poll; nothing ticks without a
-  documented exception.
-- Time is always injected (`Instant` parameters), never read inside the
-  store — this is what keeps expiry and DND logic unit-testable.
+  documented exception (the retry in "History on disk" is one).
+- Time is always injected, never read inside the store — this is what
+  keeps expiry, history age and DND logic unit-testable. `Instant` for
+  toast timing; `SystemTime` (`Notification::posted_at`) for history age.
+- History has firm limits: at most `history-cap` entries, itself at most
+  1,000 (`config::MAX_HISTORY_CAP`), and nothing older than 30 days
+  (`store::HISTORY_MAX_AGE`). Age is checked only when a notification is
+  added and when the saved history has loaded (no timer). A lower cap saved
+  at run time trims at once.
 
 ## Design language and the theme-gap protocol (binding)
 
 - **Zero hardcoded colors, sizes, or durations.** Every value comes from
-  `saola-theme` — a git dependency **pinned to a release tag** (`tag` and
-  `version` move together, never `branch = "main"`).
-- The UI spec is `docs/SAOLA-STYLE-GUIDE.md` §5 (toast timing — exact) and
-  §6 (notification card, notification centre). The theme's motion tokens
-  encode the timing.
+  `libmidgard` (imported as `midgard`), a git dependency **pinned to a release
+  tag** (`tag` and `version` move together, never `branch = "main"`), with the
+  `live` feature. Style helpers take `Chrome::Shell`. Colors, type and motion
+  come from the running `Theme`; layout sizes (`SIZES`) and fixed timings
+  (`BEHAVIOUR`) are the same in every theme. No local color or shape
+  decision.
+- The UI spec is the [Midgard style guide](https://github.com/MidgardDesktop/libmidgard/blob/libmidgard-v2.4.0/design/MIDGARD-STYLE-GUIDE.md)
+  at the pinned tag: §5 (layout sizes), §6 (behaviour and motion, including
+  notification popups) and §8 (notification card, notification centre). Move
+  every link to it with every pin bump; never vendor a copy.
+- `live` runs its watcher on its own thread with its own single-thread tokio
+  runtime. That is the one exception to the one-runtime rule above; this crate
+  still builds no runtime itself.
 - **Missing style or token?** Follow the theme-gap protocol, in order:
   1. Record the gap in `docs/UPSTREAM-THEME-DEBT.md` — the file is the
      contract.
-  2. Notify Jordan's open `saola-theme` session via SendMessage (find it
-     with ListAgents).
+  2. Tell Jordan: message an open `libmidgard` session via SendMessage (find
+     it with ListAgents), and say so in the PR.
   3. Use the closest existing helper locally in the meantime.
-  Verify any "done" claim from that session against the theme repo and its
-  release tag before bumping the pin.
+  Verify any "done" claim against the libmidgard repo and its release tag
+  before bumping the pin.
 
 ## Conventions
 
 - **Teaching notes**: Jordan is newer to Rust — comment the non-obvious
   (async ownership, proxy macros, stream bridging, the layershell respawn
   dance); prefer explicit code over clever abstraction.
-- **Config**: `notifications.toml`, hand-walked over `toml::Table` — never
-  `#[derive(Deserialize)]`. One bad knob degrades alone with its own
-  precise warning; a malformed or absent file yields full defaults, never
-  a crash. Resolution chain: `$SAOLA_CONFIG_DIR` → `$XDG_CONFIG_HOME/saola`
-  → `~/.config/saola`; empty env vars count as unset.
+- **Config**: the `[notifications]` table of the shared
+  `~/.config/midgard/config.toml`, read and followed through
+  `midgard-config` (pinned to the same tag as `libmidgard`). `Deserialize`
+  is written by hand over a `toml::Table`, never derived: the library treats
+  the table as one value, so a derived type would reset every setting on one
+  typo. One bad value degrades alone with its own warning; a missing file or
+  table gives defaults silently; a broken file gives defaults at start and
+  keeps the running settings later. `dnd-default` applies only at start-up.
+  `[notifications.apps]` is reserved and ignored. Folder chain:
+  `$MIDGARD_CONFIG_DIR` → `$XDG_CONFIG_HOME/midgard` → `~/.config/midgard`,
+  then `$XDG_CONFIG_DIRS`. The watcher runs on `midgard-config`'s own
+  thread; it is the library's runtime, not one this crate builds.
+- **Settings page**: `contrib/pages/notifications.toml` is what `ivaldi` draws
+  these settings from (`docs/PAGE-FORMAT.md` in MidgardDesktop/ivaldi; the
+  PKGBUILD installs it in `/usr/share/midgard/pages`). A new or changed setting
+  changes the page in the same commit; tests in `src/config.rs` compare the
+  two. After an edit, run `ivaldi check-page` on it (not part of the gate).
 - **Dependencies**: every non-trivial addition carries a dated survey
   comment in Cargo.toml (alternatives considered, why they lost — read
   capture's Cargo.toml for the voice).
@@ -328,7 +472,6 @@ nests each module's enum. The pattern is documented in saola-panel's
 
 ## Boundaries (binding)
 
-- v0.1 history is in-memory only — no persistence.
 - Post-v0.1 roadmap, do NOT build now: per-app config rules,
   `saola-notifyctl` CLI, inline reply, media footer, sounds.
 - Never run `sudo`; never edit Jordan's niri or user config — print the

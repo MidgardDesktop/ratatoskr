@@ -18,7 +18,7 @@ pkgver=@PKGVER@
 pkgrel=1
 pkgdesc='Ratatoskr, the notification daemon, toast popups and notification centre for the Midgard desktop environment (niri)'
 arch=('x86_64' 'aarch64')
-url='https://github.com/JorDunn/ratatoskr'
+url='https://github.com/MidgardDesktop/ratatoskr'
 license=('MIT OR Apache-2.0')
 # The package was called saola-notifications, up to 0.2.0. For a package you
 # build and install yourself it is `conflicts` that does the work: pacman asks
@@ -33,9 +33,15 @@ provides=("saola-notifications=$pkgver")
 # against saola-panel's and saola-lockscreen's own depends= lines, which
 # carry the same iced/iced_layershell stack).
 depends=('gcc-libs' 'glibc' 'libxkbcommon' 'wayland' 'vulkan-icd-loader')
-# git: the saola-theme dependency is a git dependency (pinned to a release
+# git: the libmidgard dependency is a git dependency (pinned to a release
 # tag in Cargo.toml), so `cargo fetch` needs git available.
+# The C compiler that builds the bundled SQLite is gcc, from base-devel, which
+# makepkg always expects.
 makedepends=('cargo' 'git')
+# makepkg's default options add -flto=auto to CFLAGS. The SQLite objects then
+# hold only GCC's own intermediate code, which Rust's linker (rust-lld) cannot
+# read, and the link fails with undefined sqlite3_* symbols.
+options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')
 
@@ -78,6 +84,9 @@ package() {
   install -d "$pkgdir/usr/lib/systemd/user/graphical-session.target.wants"
   ln -s ../midgard-notifications.service \
     "$pkgdir/usr/lib/systemd/user/graphical-session.target.wants/midgard-notifications.service"
+  # The settings page that ivaldi, the Midgard settings app, draws.
+  install -Dm644 contrib/pages/notifications.toml \
+    "$pkgdir/usr/share/midgard/pages/notifications.toml"
   install -Dm644 LICENSE-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
   install -Dm644 LICENSE-APACHE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
 }

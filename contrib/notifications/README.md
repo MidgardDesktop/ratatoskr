@@ -38,12 +38,19 @@ Each removal through `Dismiss` or `DismissAll` sends one
 the values `(id, 2)`, for that removed notification. The value `2`
 shows that an operator asked for the removal by hand.
 
+A notification restored from an earlier run of the daemon has no id on the
+bus. `Dismiss` cannot name it. `DismissAll` removes it and sends no signal
+for it.
+
 **Properties**
 
 - `NotificationCount: u` — The count of notifications in history at
   this time. History holds at most `history-cap` notifications (see
-  `notifications.toml` in README.md). This count does not go above
-  `history-cap`.
+  "Configuring" in README.md). This count does not go above
+  `history-cap`. It includes notifications restored from earlier runs of
+  the daemon, so it can go up soon after start-up with no new
+  notification. It can also go down with no dismissal: when notifications
+  older than 30 days are dropped, or when a lower `history-cap` is saved.
 - `DndActive: b` — This value is `true` when do-not-disturb applies at
   this time, from `DndManual`, or from a saola-capture recording under
   way.
@@ -104,7 +111,7 @@ names the release that adds it.
 
 - saola-panel keeps its half of this link in its own
   `contrib/notifications/README.md`:
-  <https://github.com/JorDunn/saola-panel/blob/main/contrib/notifications/README.md>.
+  <https://github.com/MidgardDesktop/hlidskjalf/blob/main/contrib/notifications/README.md>.
   That file points at this one and gives the indicator's own drawing
   rules, its two click bindings, and its smoke test. It does not copy
   the method and property table above.

@@ -26,6 +26,9 @@ DND but NOT recording auto-DND (never burn a toast into a screencast; it
 still lands in history). Post-v0.1 roadmap (do not build now): per-app
 config rules, `saola-notifyctl` CLI, inline reply, media footer, sounds.
 
+**Note, 2026-12-25:** history is no longer in memory only; it is kept on disk
+(JorDunn/ratatoskr#18). README.md, "What is stored", has the rules.
+
 ## Architecture (binding — every stage conforms to this)
 
 - **One binary, one process**: `iced_layershell::build_pattern::daemon`
@@ -79,6 +82,7 @@ config rules, `saola-notifyctl` CLI, inline reply, media footer, sounds.
   helper locally in the meantime. Verify any "done" claim from that
   session against the theme repo and its release tag before bumping the
   pin.
+- **Note, 2026-12-25:** the vendored guide is gone; the UI spec is the [Midgard style guide](https://github.com/JorDunn/libmidgard/blob/libmidgard-v2.4.0/design/MIDGARD-STYLE-GUIDE.md), with other section numbers.
 - **UI spec** is `docs/SAOLA-STYLE-GUIDE.md` §5 (toast timing — exact)
   and §6 (notification card, notification centre). The theme's motion
   tokens encode the timing; never hardcode durations.

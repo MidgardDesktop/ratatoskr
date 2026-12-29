@@ -1,4 +1,5 @@
-//! The notification centre: style guide §6's "Notification centre" surface —
+//! The notification centre: the Midgard style guide §8's surface
+//! (<https://github.com/MidgardDesktop/libmidgard/blob/libmidgard-v2.4.0/design/MIDGARD-STYLE-GUIDE.md>),
 //! 460 px wide, anchored 72 px from the top and 26 px from the right, its
 //! history grouped by application into collapsible groups, with a
 //! do-not-disturb toggle and a clear-all row.
@@ -20,10 +21,10 @@
 //!
 //! # Where the clamp comes from (teaching note)
 //!
-//! §6 caps the centre at `calc(100% - 98px)`, and 98 is not a number this
-//! file invents: it is `sizes.popover_top` (72, the offset from the screen
-//! top) plus `sizes.shell_edge_gap` (26, §6's "26px from the relevant
-//! edge"), the same two tokens the surface's own margins are built from. What
+//! §8 caps the centre at the screen height less its two insets, `100% - 98px`,
+//! and 98 is not a number this file invents: it is `sizes.popover_top` (72, the offset from the screen
+//! top) plus `sizes.shell_edge_gap` (26, §5's inset from the screen edge), the same two
+//! tokens the surface's own margins are built from. What
 //! this module cannot know is the `100%` — the output's height — because
 //! `iced_layershell` 0.19 exposes no output geometry to an application.
 //! `main.rs` therefore *measures* it: the first time the centre opens it
@@ -44,10 +45,12 @@
 
 use iced::widget::{Space, column, container, mouse_area, row, scrollable, toggler};
 use iced::{Element, Length, Subscription, window};
-use saola_theme::{Surface, Theme};
+use midgard::theme::schema::Case;
+use midgard::{Chrome, Theme};
 
 use crate::modules::toast;
-use crate::store::{Notification, Store, invoke_action_policy};
+use crate::store::{EntryKey, HistoryEntry, Store, invoke_action_policy};
+use crate::surface;
 
 // ---------------------------------------------------------------------
 // The view model: history, grouped by application.
@@ -66,7 +69,7 @@ pub struct Group<'a> {
     /// same answer without either of them touching the store again.
     pub collapsed: bool,
     /// Newest first.
-    pub notifications: Vec<&'a Notification>,
+    pub entries: Vec<&'a HistoryEntry>,
 }
 
 /// Groups the store's flat history by `app_name`, **at view time** — the
@@ -79,17 +82,15 @@ pub struct Group<'a> {
 pub fn group_history(store: &Store) -> Vec<Group<'_>> {
     let mut groups: Vec<Group<'_>> = Vec::new();
 
-    for notification in store.history().iter().rev() {
-        if let Some(group) = groups
-            .iter_mut()
-            .find(|group| group.app_name == notification.app_name)
-        {
-            group.notifications.push(notification);
+    for entry in store.history().iter().rev() {
+        let app_name = &entry.notification.app_name;
+        if let Some(group) = groups.iter_mut().find(|group| group.app_name == app_name) {
+            group.entries.push(entry);
         } else {
             groups.push(Group {
-                app_name: &notification.app_name,
-                collapsed: store.is_collapsed(&notification.app_name),
-                notifications: vec![notification],
+                app_name,
+                collapsed: store.is_collapsed(app_name),
+                entries: vec![entry],
             });
         }
     }
@@ -102,7 +103,7 @@ pub fn group_history(store: &Store) -> Vec<Group<'_>> {
 // ---------------------------------------------------------------------
 
 /// One group's block height: its header row (`sizes.notification_centre_row`
-/// — §6's "the height of one card or entry row" for this surface), plus (when
+/// — §5's "one card or entry row" for this surface), plus (when
 /// the group is expanded) every card and the
 /// `sizes.notification_centre_card_gap` that separates each card from what is
 /// above it.
@@ -116,40 +117,37 @@ pub fn group_height(theme: &Theme, group: &Group<'_>) -> f32 {
         return header;
     }
     let cards: f32 = group
-        .notifications
+        .entries
         .iter()
-        .map(|notification| {
-            theme.sizes.notification_centre_card_gap + toast::card_height(theme, notification)
+        .map(|entry| {
+            theme.sizes.notification_centre_card_gap
+                + toast::card_height(theme, &entry.notification)
         })
         .sum();
     header + cards
 }
 
 /// The centre's **hug** height: exactly as tall as its content wants to be,
-/// before any clamp. §6: "It hugs its content and only reaches full height
-/// when there is enough to show."
+/// before any clamp. §8: "It is as tall as its content".
 ///
 /// The three fixed pieces (`chrome` below) are the centre's own vertical
 /// padding (`sizes.notification_centre_padding`, twice), the
-/// title/do-not-disturb header row (`sizes.hit_target_bar` — §6 states that
-/// height for this row specifically, and it is what
+/// title/do-not-disturb header row (`sizes.hit_target_bar`, which is what
 /// [`header_row`] declares), and the gap under it
 /// (`sizes.notification_centre_group_gap`). An empty centre adds one
 /// `sizes.list_row` for the empty-state line — that is the height
-/// [`saola_theme::widget::empty_state_row`] itself declares, so the budget
+/// [`midgard::widget::empty_state_row`] itself declares, so the budget
 /// names the same token the widget does — and no clear-all row, because
 /// there is nothing to clear. A non-empty one adds the group blocks, the
 /// group gaps between them, and the clear-all row with its own gap above it.
 ///
 /// # The three centre tokens (teaching note)
 ///
-/// `saola-theme-v0.14.0` added `sizes.notification_centre_{padding,
-/// group_gap,row}` so that a second consumer of this shape — §6 names a
-/// panel indicator popover and a settings preview — cannot reinvent the
-/// rhythm differently. This function used to assemble it from the generic
-/// `popover_padding` / `island_gap` / `list_row`, which carry the same
-/// numbers; naming the centre's own tokens is what keeps the two surfaces
-/// tied together if those numbers ever move apart.
+/// `sizes.notification_centre_{padding,group_gap,row}` exist so that a second
+/// consumer of this shape — §8 names an indicator popover and a settings
+/// preview — cannot reinvent the rhythm differently. Naming them, not the
+/// generic sizes that carry the same numbers, keeps the surfaces tied
+/// together if those numbers ever move apart.
 ///
 /// Every term is a token. Nothing here is measured text: a layer-shell
 /// surface is sized before iced lays anything out, which is also why
@@ -190,6 +188,17 @@ pub fn surface_height(theme: &Theme, groups: &[Group<'_>], max_height: Option<u3
     }
 }
 
+/// Whether the list has to scroll: only when the screen limits the centre to
+/// less than its content.
+///
+/// This is decided here, from the model, and not by comparing the laid-out
+/// sizes. At a fractional output scale the viewport can be a little smaller
+/// than the surface (870 px at 1.2 is laid out as 869.99994), and iced's
+/// `scrollable` shows its bar on any excess at all.
+fn overflows(theme: &Theme, groups: &[Group<'_>], max_height: Option<u32>) -> bool {
+    max_height.is_some_and(|max| centre_height(theme, groups) > max as f32)
+}
+
 // ---------------------------------------------------------------------
 // The module: state, messages, update, view, subscription.
 // ---------------------------------------------------------------------
@@ -200,8 +209,9 @@ pub fn surface_height(theme: &Theme, groups: &[Group<'_>], max_height: Option<u3
 pub enum Message {
     /// A group header was clicked — collapse or expand that application.
     ToggleGroup(String),
-    /// A history row was clicked outside any action pill: dismiss it.
-    Dismiss(u32),
+    /// A history row was clicked outside any action pill: dismiss it. Named by
+    /// key, because a row restored from disk has no bus id.
+    Dismiss(EntryKey),
     /// The clear-all row was clicked.
     ClearAll,
     /// The do-not-disturb toggle moved. Manual DND only — the recording
@@ -237,8 +247,9 @@ pub enum Action {
     /// already `false`; `main.rs` only has to unmap the surface.
     Close,
     /// These notifications were dismissed from the centre. `main.rs` emits
-    /// `NotificationClosed(id, 2)` for each — §6 dismissals are always
-    /// user-dismissals. Never empty.
+    /// `NotificationClosed(id, 2)` for each — these are always
+    /// user-dismissals. Never empty: when only entries restored from disk
+    /// went, no signal is owed and the answer is [`Action::None`].
     Closed(Vec<u32>),
     /// An action pill inside a history card was clicked. `main.rs` always
     /// emits `ActionInvoked(id, key)`; `closed` is
@@ -310,22 +321,9 @@ impl Centre {
                 Action::None
             }
 
-            Message::Dismiss(id) => {
-                if store.dismiss_notification(id) {
-                    Action::Closed(vec![id])
-                } else {
-                    Action::None
-                }
-            }
+            Message::Dismiss(key) => closed(store.dismiss_entry(key)),
 
-            Message::ClearAll => {
-                let ids = store.clear_all();
-                if ids.is_empty() {
-                    Action::None
-                } else {
-                    Action::Closed(ids)
-                }
-            }
+            Message::ClearAll => closed(store.clear_all()),
 
             Message::SetDnd(manual) => Action::Dnd(manual),
 
@@ -339,6 +337,9 @@ impl Centre {
                 let Some(resident) = store
                     .history()
                     .iter()
+                    // A restored entry has no pills, and an id cannot name it.
+                    .filter(|entry| entry.bus_id().is_some())
+                    .map(|entry| &entry.notification)
                     .chain(store.toasts().iter().map(|toast| &toast.notification))
                     .find(|notification| notification.id == id)
                     .map(|notification| notification.resident)
@@ -381,8 +382,9 @@ impl Centre {
         }
     }
 
-    /// §6's centre: a title-and-DND row, the grouped history in a
-    /// `scrollable`, and a clear-all row.
+    /// §8's centre: a title-and-DND row, the grouped history, and a clear-all
+    /// row. The history is in a `scrollable` when it is taller than
+    /// `max_height` allows (see [`surface_height`]).
     ///
     /// # Why the horizontal insets are not all the same (teaching note)
     ///
@@ -393,7 +395,7 @@ impl Centre {
     /// nothing to clip, and the text rows above and below take a second
     /// `island_gap` of their own to sit at
     /// `sizes.notification_centre_padding` (20) from the surface edge, where
-    /// §6 puts this surface's text. The *vertical* padding is that centre
+    /// §5 puts this surface's text. The *vertical* padding is that centre
     /// token directly — the horizontal one is derived from the two widths
     /// and cannot be, which is why the two axes name different tokens.
     pub fn view<'a>(
@@ -401,6 +403,7 @@ impl Centre {
         theme: &Theme,
         store: &'a Store,
         dnd_manual: bool,
+        max_height: Option<u32>,
     ) -> Element<'a, Message> {
         let groups = group_history(store);
 
@@ -415,9 +418,9 @@ impl Centre {
             // so it used to be wrapped in a fixed-height container by hand.
             // The row variant declares `sizes.list_row` itself, which is
             // exactly what `centre_height` budgets for it.
-            stack = stack.push(saola_theme::widget::empty_state_row(
+            stack = stack.push(midgard::widget::empty_state_row(
                 theme,
-                Surface::Ink,
+                Chrome::Shell,
                 "No notifications",
             ));
         } else {
@@ -425,15 +428,18 @@ impl Centre {
             for group in &groups {
                 list = list.push(group_block(theme, group));
             }
-            // The scrollable is what turns the clamp into scrolling rather
-            // than clipping: it is `Fill`, so it takes whatever height is
-            // left after the two fixed rows — the whole hug height when the
-            // centre fits, and the clamped remainder when it does not.
-            stack = stack.push(
+            // Both are `Fill`, so the list takes the height left after the
+            // two fixed rows. The scrollable is what turns the clamp into
+            // scrolling rather than clipping.
+            let list: Element<'a, Message> = if overflows(theme, &groups, max_height) {
                 scrollable(list)
                     .height(Length::Fill)
-                    .style(saola_theme::style::scrollable::rest(theme, Surface::Ink)),
-            );
+                    .style(midgard::style::scrollable::rest(theme, Chrome::Shell))
+                    .into()
+            } else {
+                container(list).height(Length::Fill).into()
+            };
+            stack = stack.push(list);
             stack = stack.push(clear_all_row(theme));
         }
 
@@ -444,7 +450,7 @@ impl Centre {
                 theme.sizes.notification_centre_padding,
                 theme.sizes.island_gap,
             ])
-            .style(saola_theme::style::container::popover(theme))
+            .style(panel_style(theme))
             .into()
     }
 
@@ -473,58 +479,76 @@ impl Centre {
     }
 }
 
-/// The title row: §6's section label on the left, the do-not-disturb toggle
-/// on the right, in one `sizes.hit_target_bar`-tall band.
-///
-/// §6 (as of the `saola-theme-v0.14.0` style guide) states that height for
-/// this row by name: "The header row holds the title and the do-not-disturb
-/// toggle. It is `sizes.hit_target_bar` tall." `saola-theme-v0.15.0` then
-/// added [`saola_theme::widget::bar_row_container`] — the
-/// `hit_target_bar`-tall twin of `list_row_container` — for exactly this
-/// band, so the hand-built container this row used to need (there was no
-/// helper for a band that isn't `list_row` tall) is gone; the row still owns
-/// its own horizontal `island_gap` padding, since the helper is pure
-/// vertical geometry and takes none of its own. [`centre_height`] budgets
-/// the same `hit_target_bar` token.
+/// The panel's style: `libmidgard`'s own, without a border where the theme has
+/// no outline ([`surface::without_empty_outline`]).
+fn panel_style(theme: &Theme) -> impl Fn(&iced::Theme) -> container::Style + use<> {
+    surface::without_empty_outline(
+        midgard::style::container::popover(theme, Chrome::Shell),
+        theme.ground(Chrome::Shell).elevation.popover.outline.a,
+    )
+}
+
+/// The answer to a dismissal: the bus ids that are owed a
+/// `NotificationClosed`, if any.
+fn closed(ids: Vec<u32>) -> Action {
+    if ids.is_empty() {
+        Action::None
+    } else {
+        Action::Closed(ids)
+    }
+}
+
+/// The title row: §8's section label on the left, the do-not-disturb toggle
+/// on the right, in a [`midgard::widget::bar_row_container`], which is
+/// `sizes.hit_target_bar` tall ([`centre_height`] budgets the same token).
+/// The row owns its own horizontal `island_gap` padding, since the helper is
+/// pure vertical geometry.
 fn header_row<'a>(theme: &Theme, dnd_manual: bool) -> Element<'a, Message> {
     let toggle = row![
-        saola_theme::widget::text::body(theme, Surface::Ink, "Do not disturb"),
+        midgard::widget::text::body(theme, Chrome::Shell, "Do not disturb"),
         toggler(dnd_manual)
             .on_toggle(Message::SetDnd)
-            .style(saola_theme::style::toggles::toggler(theme, Surface::Ink)),
+            .style(midgard::style::toggles::toggler(theme, Chrome::Shell)),
     ]
     .spacing(theme.sizes.pill_gap)
     .align_y(iced::Center);
 
+    // `motifs.label_case` says whether this theme writes labels in capitals.
+    let title = match theme.motifs.label_case {
+        Case::Upper => "NOTIFICATIONS",
+        Case::None => "Notifications",
+    };
+
     let content = row![
-        saola_theme::widget::text::label(theme, Surface::Ink, "NOTIFICATIONS"),
+        midgard::widget::text::label(theme, Chrome::Shell, title),
         Space::new().width(Length::Fill),
         toggle,
     ]
     .align_y(iced::Center);
 
-    saola_theme::widget::bar_row_container(theme, content)
+    midgard::widget::bar_row_container(theme, content)
         .padding([0.0, theme.sizes.island_gap])
         .into()
 }
 
 /// One application's block: the theme's own group-header row (label, count
 /// chip, chevron) and, unless the group is collapsed, its cards, spaced by
-/// `sizes.notification_centre_card_gap` — §6's in-group rhythm, header to
+/// `sizes.notification_centre_card_gap` — §5's in-group rhythm, header to
 /// first card and card to card.
 fn group_block<'a>(theme: &Theme, group: &Group<'a>) -> Element<'a, Message> {
-    let mut block = column![saola_theme::widget::group_header(
+    let mut block = column![midgard::widget::group_header(
         theme,
+        Chrome::Shell,
         group.app_name,
-        group.notifications.len(),
+        group.entries.len(),
         group.collapsed,
         Some(Message::ToggleGroup(group.app_name.to_string())),
     )]
     .spacing(theme.sizes.notification_centre_card_gap);
 
     if !group.collapsed {
-        for notification in &group.notifications {
-            block = block.push(history_card(theme, notification));
+        for entry in &group.entries {
+            block = block.push(history_card(theme, entry));
         }
     }
 
@@ -548,21 +572,20 @@ fn group_block<'a>(theme: &Theme, group: &Group<'a>) -> Element<'a, Message> {
 /// captures its click first and this `on_press` never fires for it (iced
 /// 0.14's `mouse_area` updates its child before its own press handling —
 /// verified against the widget's source in Stage 6).
-fn history_card<'a>(theme: &Theme, notification: &'a Notification) -> Element<'a, Message> {
-    let id = notification.id;
-    mouse_area(toast::card_view(theme, notification, 1.0, None).map(Message::Card))
-        .on_press(Message::Dismiss(id))
+fn history_card<'a>(theme: &Theme, entry: &'a HistoryEntry) -> Element<'a, Message> {
+    mouse_area(toast::card_view(theme, &entry.notification, 1.0, None).map(Message::Card))
+        .on_press(Message::Dismiss(entry.key))
         .into()
 }
 
 /// The clear-all row: one right-aligned pill, `sizes.hit_target_bar` tall.
 fn clear_all_row<'a>(theme: &Theme) -> Element<'a, Message> {
-    let button = saola_theme::widget::icon_button(
+    let button = midgard::widget::icon_button(
         theme,
-        Surface::Ink,
-        saola_theme::Icon::Trash2,
+        Chrome::Shell,
+        midgard::Icon::Trash2,
         Some("Clear all"),
-        saola_theme::widget::role(theme, Surface::Ink, saola_theme::widget::Emphasis::Quiet),
+        midgard::widget::role(theme, Chrome::Shell, midgard::widget::Emphasis::Quiet),
         Some(Message::ClearAll),
     );
 
@@ -573,17 +596,19 @@ fn clear_all_row<'a>(theme: &Theme) -> Element<'a, Message> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use std::time::{Instant, SystemTime};
+
+    use midgard::theme::Mode;
 
     use super::*;
-    use crate::store::{Action as StoreAction, Limits, Urgency};
+    use crate::store::{Action as StoreAction, Limits, Notification, Urgency};
 
     // ------------------------------------------------------------------
     // Test helpers
     // ------------------------------------------------------------------
 
     fn theme() -> Theme {
-        Theme::saola()
+        Theme::default()
     }
 
     fn limits() -> Limits {
@@ -591,12 +616,13 @@ mod tests {
             icon_tile: 36.0,
             toast_idle_ms: 5000,
             toast_envelope_ms: 0,
+            toast_entrance_ms: 0,
             toast_max_stack: 3,
             history_cap: 100,
         }
     }
 
-    fn notification(id: u32, app_name: &str, now: Instant) -> Notification {
+    fn notification(id: u32, app_name: &str) -> Notification {
         Notification {
             id,
             app_name: app_name.to_string(),
@@ -609,7 +635,7 @@ mod tests {
             expire_timeout: -1,
             transient: false,
             resident: false,
-            posted_at: now,
+            posted_at: SystemTime::UNIX_EPOCH,
         }
     }
 
@@ -619,7 +645,7 @@ mod tests {
         let now = Instant::now();
         let mut store = Store::new();
         for (id, app) in apps {
-            store.notify(notification(*id, app, now), 0, true, now, &limits());
+            store.notify(notification(*id, app), 0, true, now, &limits());
         }
         store
     }
@@ -640,7 +666,7 @@ mod tests {
 
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].app_name, "slack");
-        assert_eq!(groups[0].notifications.len(), 3);
+        assert_eq!(groups[0].entries.len(), 3);
     }
 
     #[test]
@@ -655,9 +681,9 @@ mod tests {
         );
         assert_eq!(
             groups[0]
-                .notifications
+                .entries
                 .iter()
-                .map(|n| n.id)
+                .map(|n| n.notification.id)
                 .collect::<Vec<_>>(),
             vec![3, 1],
             "within a group the newest row is on top"
@@ -712,7 +738,7 @@ mod tests {
         let expected = empty_chrome
             + theme.sizes.notification_centre_row
             + theme.sizes.notification_centre_card_gap
-            + toast::card_height(&theme, groups[0].notifications[0])
+            + toast::card_height(&theme, &groups[0].entries[0].notification)
             + theme.sizes.notification_centre_group_gap
             + theme.sizes.hit_target_bar;
 
@@ -746,9 +772,12 @@ mod tests {
         let collapsed = centre_height(&theme, &group_history(&store));
 
         let cards: f32 = group_history(&store)[0]
-            .notifications
+            .entries
             .iter()
-            .map(|n| theme.sizes.notification_centre_card_gap + toast::card_height(&theme, n))
+            .map(|n| {
+                theme.sizes.notification_centre_card_gap
+                    + toast::card_height(&theme, &n.notification)
+            })
             .sum();
         assert_eq!(expanded - collapsed, cards);
         assert!(collapsed < expanded);
@@ -777,12 +806,9 @@ mod tests {
         assert_eq!(centre_height(&theme, &groups), expected);
     }
 
-    /// §6: "The header row holds the title and the do-not-disturb toggle.
-    /// It is `sizes.hit_target_bar` tall." It is the only term of an empty
-    /// centre's chrome that is neither padding nor a gap nor the
-    /// empty-state row, so subtracting those three leaves exactly that
-    /// token. Before `saola-theme-v0.14.0`'s style guide said so, this row
-    /// was a `sizes.list_row` (38) — two pixels shorter.
+    /// The header row is `sizes.hit_target_bar` tall. It is the only term of
+    /// an empty centre's chrome that is neither padding nor a gap nor the
+    /// empty-state row, so subtracting those three leaves exactly that token.
     #[test]
     fn the_header_row_is_a_hit_target_bar_not_a_list_row() {
         let theme = theme();
@@ -816,6 +842,43 @@ mod tests {
         );
     }
 
+    /// A surface shorter than its content squeezes the last card. Text sizes
+    /// and line heights come from the theme and can give card heights a
+    /// fraction, and the surface is a whole number of pixels, so the content
+    /// must be whole too.
+    #[test]
+    fn the_surface_is_never_shorter_than_its_content() {
+        use midgard::theme::Mode;
+
+        let apps = ["a", "b", "c", "d", "e", "f"];
+        for base in [Theme::index(Mode::Light), Theme::classic(Mode::Light)] {
+            // The shipped text first, then what a theme file can change.
+            for (line_height, scale) in [(None, 1.0), (Some(1.2), 2.0), (Some(1.6), 1.0)] {
+                let mut theme = base.clone();
+                if let Some(line_height) = line_height {
+                    theme.typography.line_height = line_height;
+                }
+                theme.typography.roles.body_strong.size *= scale;
+                theme.typography.roles.meta.size *= scale;
+                theme.typography.roles.secondary.size *= scale;
+
+                for count in 1..=apps.len() {
+                    let entries: Vec<(u32, &str)> =
+                        (1..).zip(apps.iter().copied()).take(count).collect();
+                    let store = store_with(&entries);
+                    let groups = group_history(&store);
+                    let content = centre_height(&theme, &groups);
+                    let surface = surface_height(&theme, &groups, None);
+
+                    assert_eq!(
+                        surface as f32, content,
+                        "{count} groups, line height {line_height:?}, text x{scale}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_clamp_taller_than_the_content_leaves_the_hug_height_alone() {
         let theme = theme();
@@ -842,6 +905,18 @@ mod tests {
             "forty groups must overflow a 1080p screen, or this test proves nothing"
         );
         assert_eq!(surface_height(&theme, &groups, Some(clamp)), clamp);
+    }
+
+    #[test]
+    fn the_list_scrolls_only_when_the_clamp_is_below_the_content() {
+        let theme = theme();
+        let store = store_with(&[(1, "slack")]);
+        let groups = group_history(&store);
+        let hug = surface_height(&theme, &groups, None);
+
+        assert!(!overflows(&theme, &groups, None));
+        assert!(!overflows(&theme, &groups, Some(hug)));
+        assert!(overflows(&theme, &groups, Some(hug - 1)));
     }
 
     #[test]
@@ -900,7 +975,7 @@ mod tests {
         let mut store = store_with(&[(1, "slack"), (2, "mail")]);
 
         assert_eq!(
-            centre.update(Message::Dismiss(1), &mut store, None),
+            centre.update(Message::Dismiss(EntryKey::New(1)), &mut store, None),
             Action::Closed(vec![1])
         );
         assert_eq!(store.history().len(), 1);
@@ -912,7 +987,7 @@ mod tests {
         let mut store = store_with(&[(1, "slack")]);
 
         assert_eq!(
-            centre.update(Message::Dismiss(99), &mut store, None),
+            centre.update(Message::Dismiss(EntryKey::New(99)), &mut store, None),
             Action::None,
             "no NotificationClosed is owed for an id the store never had"
         );
@@ -1015,7 +1090,7 @@ mod tests {
     fn store_with_action(resident: bool) -> Store {
         let now = Instant::now();
         let mut store = Store::new();
-        let mut notification = notification(1, "slack", now);
+        let mut notification = notification(1, "slack");
         notification.resident = resident;
         notification.actions = vec![StoreAction {
             key: "reply".to_string(),
@@ -1082,5 +1157,37 @@ mod tests {
             ),
             Action::None
         );
+    }
+
+    // ------------------------------------------------------------------
+    // The panel's outline
+    // ------------------------------------------------------------------
+
+    fn styled(theme: &Theme) -> container::Style {
+        panel_style(theme)(&iced::Theme::Light)
+    }
+
+    fn upstream(theme: &Theme) -> container::Style {
+        midgard::style::container::popover(theme, Chrome::Shell)(&iced::Theme::Light)
+    }
+
+    #[test]
+    fn a_panel_whose_theme_has_no_outline_has_no_border_width() {
+        for theme in [Theme::classic(Mode::Light), Theme::classic(Mode::Dark)] {
+            let mut expected = upstream(&theme);
+            expected.border.width = 0.0;
+
+            assert_eq!(styled(&theme), expected);
+        }
+    }
+
+    #[test]
+    fn a_panel_whose_theme_has_an_outline_keeps_it() {
+        for theme in [Theme::index(Mode::Light), Theme::index(Mode::Dark)] {
+            let style = styled(&theme);
+
+            assert_eq!(style.border.width, theme.geometry.stroke.hairline);
+            assert_eq!(style, upstream(&theme));
+        }
     }
 }

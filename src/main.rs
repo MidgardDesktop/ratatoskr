@@ -2,6 +2,9 @@
 //! daemon, toast stack and (Stage 7) notification centre — one binary, one
 //! process, one runtime.
 //!
+//! The look and the timing follow the Midgard style guide at the pinned tag:
+//! <https://github.com/MidgardDesktop/libmidgard/blob/libmidgard-v2.4.0/design/MIDGARD-STYLE-GUIDE.md>
+//!
 //! # The process shape (teaching note)
 //!
 //! This file boots an `iced_layershell::build_pattern::daemon`: a winit-style
@@ -26,34 +29,43 @@
 //!
 //! # Where the clock is read
 //!
-//! Twice, both in this file: [`Daemon::update`] stamps `Instant::now()` on the
-//! event it is handling, and [`Daemon::view`] reads it to place each card in
-//! its animation. Nothing in `store.rs` or `modules/toast.rs` ever reads the
-//! clock — that is what makes the expiry and animation math unit-testable
-//! (AGENTS.md's Resilience rules).
+//! Only in this file: [`Daemon::update`] stamps `Instant::now()` on the event
+//! it is handling, and [`Daemon::view`] reads it to place each card in its
+//! animation. An arriving notification also gets the wall-clock time
+//! (`SystemTime::now()`), which only the history's age limit uses. Nothing in
+//! `store.rs` or `modules/toast.rs` ever reads either clock — that is what
+//! makes the expiry, age and animation math unit-testable (AGENTS.md's
+//! Resilience rules).
 
 mod config;
-mod config_watch;
 mod dbus;
+mod history;
 mod modules;
+mod outputs;
+mod stop;
 mod store;
+mod surface;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::future::Future;
 use std::io::Write;
-use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
-use iced::futures::channel::mpsc;
+use iced::futures::channel::{mpsc, oneshot};
 use iced::futures::{SinkExt, Stream, StreamExt};
-use iced::widget::Space;
-use iced::{Element, Subscription, Task, window};
+use iced::widget::{Space, container};
+use iced::{Element, Length, Subscription, Task, window};
+use iced_layershell::actions::ActionCallback;
 use iced_layershell::build_pattern::daemon;
 use iced_layershell::reexport::{Anchor, KeyboardInteractivity, Layer, NewLayerShellSettings};
 use iced_layershell::settings::{LayerShellSettings, Settings, StartMode};
 use iced_layershell::to_layer_message;
-use saola_theme::Theme;
+use midgard::live::AppearanceEvent;
+use midgard::theme::{BEHAVIOUR, SIZES};
+use midgard::{Chrome, Theme};
 
 fn main() -> ExitCode {
     // Answered before anything else starts, so asking for the version never
@@ -99,16 +111,33 @@ fn init_tracing() {
 }
 
 fn run_daemon() -> ExitCode {
-    // The one `Theme` built before the daemon exists, purely so `default_font`
-    // can be computed from it. `Daemon::boot` builds its own
-    // (`Theme::saola()`); this crate has no config knob that overrides the
-    // palette, so there is nothing to thread between the two beyond staying in
-    // sync by construction — the same note `saola-capture::run_daemon` carries.
-    let theme = Theme::saola();
-    let default_font = saola_theme::convert::ui_font(&theme);
+    // The theme the daemon starts with. It follows later changes itself (see
+    // `Daemon::on_theme_changed`), but the default font is fixed here for the
+    // life of the process: a theme with another font family needs a restart.
+    //
+    // Teaching note (`Arc`): the theme is shared and read-only, so cloning
+    // the `Arc` copies a pointer, not the theme.
+    let theme = midgard::live::initial();
+    if let Some(error) = boot_theme_error() {
+        tracing::warn!(
+            error = %error,
+            "ratatoskr: the selected theme cannot be used — using the Index theme"
+        );
+    }
+    let default_font = midgard::convert::ui_font(&theme);
+
+    // Read here, once, and handed to the daemon: what was wrong with the file,
+    // and a `notifications.toml` that nothing reads any more.
+    let config_file = config::ConfigFile::open(None);
+    for warning in config_file.startup_report() {
+        tracing::warn!("ratatoskr: {warning}");
+    }
+    if let Some(hint) = config::leftover_file_warning() {
+        tracing::warn!("ratatoskr: {hint}");
+    }
 
     let result = daemon(
-        Daemon::boot,
+        move || Daemon::boot(theme.clone(), config_file.clone(), history::Place::User),
         // The app-wide layer-shell namespace, not the program's name. The
         // Midgard naming rule has not settled namespaces yet, so this and the
         // two per-surface ones below keep their old form on purpose.
@@ -119,8 +148,8 @@ fn run_daemon() -> ExitCode {
     .subscription(Daemon::subscription)
     .theme(Daemon::theme)
     // Transparent app-wide background. Without it iced clears every surface
-    // to `to_iced_theme`'s own `background` (`palette.ink`) before drawing,
-    // so a rounded, fading card would be composited over an opaque ink
+    // to `to_iced_theme`'s own `background` (the theme's ground) before drawing,
+    // so a rounded, fading card would be composited over an opaque
     // rectangle the size of the whole surface instead of over the wallpaper.
     // `saola-capture` found this the hard way with `grim`; copied rather than
     // rediscovered.
@@ -162,6 +191,21 @@ fn run_daemon() -> ExitCode {
     }
 }
 
+/// Why the selected theme was refused at start-up, if it was.
+///
+/// `midgard::live::initial` falls back to Index without saying why, and the
+/// subscription does not repeat an error that was already there when it
+/// started, so without this second look a broken theme file would be silent
+/// until its next save. The settings portal is skipped: it decides light or
+/// dark, not whether a file can be read.
+fn boot_theme_error() -> Option<midgard::theme::ThemeError> {
+    let options = midgard::live::WatchOptions {
+        portal: false,
+        ..Default::default()
+    };
+    midgard::live::current(&options).error
+}
+
 // ---------------------------------------------------------------------
 // Surfaces
 // ---------------------------------------------------------------------
@@ -174,7 +218,8 @@ enum SurfaceRole {
     /// The toast stack (`modules::toast`). Mapped by
     /// [`Daemon::sync_toast_surface`] on the first card, resized by
     /// unmap-then-respawn whenever the stack's declared height changes, and
-    /// unmapped once the last card leaves.
+    /// unmapped once the last card leaves, while the centre is open or while
+    /// the screen is recorded.
     Toasts,
     /// The notification centre (`modules::centre`). Mapped by
     /// [`Daemon::sync_centre_surface`] while [`modules::centre::Centre`] says
@@ -187,7 +232,7 @@ enum SurfaceRole {
 ///
 /// # Why a hug-height surface needs a measuring mode at all (teaching note)
 ///
-/// Style guide §6 caps the centre at `calc(100% - 98px)` — the output's
+/// Style guide §8 caps the centre at `100% - 98px` — the output's
 /// height, less `sizes.popover_top` (72) above it and
 /// `sizes.shell_edge_gap` (26) below. `iced_layershell` 0.19 gives an
 /// application no way to *ask* how tall the output is: there is no output
@@ -208,9 +253,10 @@ enum CentreMode {
     /// Anchored Top|Bottom|Right at zero height: one frame of "compositor,
     /// how much room is there?".
     Measure,
-    /// Anchored Top|Right at exactly this many logical pixels — the content's
-    /// own height, clamped (see [`modules::centre::surface_height`]).
-    Hug(u32),
+    /// Anchored Top|Right around content of this size — its own height,
+    /// clamped (see [`modules::centre::surface_height`]), with room for the
+    /// shadow (see [`surface::centre`]).
+    Hug(surface::Geometry),
 }
 
 /// The centre surface the daemon currently has mapped, and what it was asked
@@ -221,7 +267,7 @@ struct CentreSurface {
     mode: CentreMode,
 }
 
-/// What the daemon knows about §6's `100% - 98px` clamp.
+/// What the daemon knows about §8's `100% - 98px` clamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CentreClamp {
     /// Not measured yet — the next centre open runs in
@@ -229,7 +275,7 @@ enum CentreClamp {
     Unknown,
     /// The compositor stretched a [`CentreMode::Measure`] surface to this
     /// many logical pixels: `output_height − sizes.popover_top −
-    /// sizes.shell_edge_gap`, which is §6's clamp exactly.
+    /// sizes.shell_edge_gap`, which is §8's clamp exactly.
     Measured(u32),
     /// The measuring surface came back with a useless height (zero), so this
     /// compositor will not answer the question. The centre falls back to its
@@ -240,35 +286,29 @@ enum CentreClamp {
     Unavailable,
 }
 
-/// The toast surface's layer-shell settings, sized for the stack's current
-/// declared height (`modules::toast::stack_height`).
+/// The toast surface's layer-shell settings, for the stack's current declared
+/// height (`modules::toast::stack_height`) and the room its shadow needs
+/// (`surface::toast`).
 ///
-/// Geometry is §6's, taken from tokens: `sizes.notification_card_width`
+/// Geometry is §5's, taken from tokens: a card is `sizes.notification_card_width`
 /// wide, `sizes.popover_top` below the screen top (the same offset
 /// saola-panel's popovers use, so a toast never collides with the panel) and
-/// `sizes.shell_edge_gap` in from the right edge — 26 px, §6's "26px from
-/// the relevant edge". That token is the theme's own name for this inset as
-/// of `saola-theme-v0.14.0`; this file used to borrow
-/// `sizes.panel_margin_islands` (the panel's islands margin, the same
-/// number under a name about none of these surfaces).
+/// `sizes.shell_edge_gap` (26 px) in from the right edge.
 ///
 /// `exclusive_zone: 0` reserves nothing but still lets the compositor keep
 /// the surface clear of anyone else's reserved strip.
 /// `KeyboardInteractivity::None` is binding (AGENTS.md): a toast must never
 /// take the keyboard. `events_transparent: false` is the opposite — the card
 /// has to receive hover and clicks — which is precisely why the surface is
-/// resized to fit its content; see [`Daemon::sync_toast_surface`].
-fn toast_surface_settings(theme: &Theme, height: u32) -> NewLayerShellSettings {
+/// resized to fit its content (see [`Daemon::sync_toast_surface`]) and why its
+/// input region leaves out the shadow's band (see
+/// [`Daemon::on_surface_sized`]).
+fn toast_surface_settings(geometry: surface::Geometry) -> NewLayerShellSettings {
     NewLayerShellSettings {
         anchor: Anchor::Top | Anchor::Right,
         layer: Layer::Overlay,
-        size: Some((theme.sizes.notification_card_width.round() as u32, height)),
-        margin: Some((
-            theme.sizes.popover_top.round() as i32,
-            theme.sizes.shell_edge_gap.round() as i32,
-            0,
-            0,
-        )),
+        size: Some(geometry.size()),
+        margin: Some((geometry.margin_top, geometry.margin_right, 0, 0)),
         exclusive_zone: Some(0),
         keyboard_interactivity: KeyboardInteractivity::None,
         events_transparent: false,
@@ -282,7 +322,7 @@ fn toast_surface_settings(theme: &Theme, height: u32) -> NewLayerShellSettings {
 
 /// The centre surface's layer-shell settings for one [`CentreMode`].
 ///
-/// Geometry is §6's "Notification centre", every number a token:
+/// Geometry is §8's "Notification centre", every number a token:
 /// `sizes.notification_centre_width` (460) wide, `sizes.popover_top` (72)
 /// below the screen top, `sizes.shell_edge_gap` (26) in from the right
 /// edge — the same screen-edge inset the toast surface uses.
@@ -316,11 +356,11 @@ fn centre_surface_settings(theme: &Theme, mode: CentreMode) -> NewLayerShellSett
             namespace,
             ..Default::default()
         },
-        CentreMode::Hug(height) => NewLayerShellSettings {
+        CentreMode::Hug(geometry) => NewLayerShellSettings {
             anchor: Anchor::Top | Anchor::Right,
             layer: Layer::Overlay,
-            size: Some((width, height)),
-            margin: Some((top, edge, 0, 0)),
+            size: Some(geometry.size()),
+            margin: Some((geometry.margin_top, geometry.margin_right, 0, 0)),
             exclusive_zone: Some(0),
             keyboard_interactivity: KeyboardInteractivity::OnDemand,
             events_transparent: false,
@@ -337,19 +377,28 @@ fn centre_surface_settings(theme: &Theme, mode: CentreMode) -> NewLayerShellSett
 /// The daemon's whole state.
 #[derive(Debug)]
 struct Daemon {
-    theme: Theme,
-    /// `notifications.toml` as last loaded or reloaded.
+    /// The live Midgard theme. Replaced only by
+    /// [`Daemon::on_theme_changed`].
+    theme: Arc<Theme>,
+    /// The `[notifications]` settings in force.
     config: config::NotificationsConfig,
-    /// Where that file is, if it resolved — held so `subscription` can watch
-    /// it. `None` means no config directory resolved at all, in which case
-    /// there is nothing to watch and defaults stand for the whole run.
-    config_path: Option<PathBuf>,
+    /// The warnings the last good reading of the table gave, so that only new
+    /// ones are logged.
+    config_warnings: Vec<String>,
+    /// The file the settings came from — held so `subscription` can watch it.
+    config_file: config::ConfigFile,
     /// The theme-and-config values `store.rs` needs, resolved once at boot.
-    /// `history_cap` is refreshed on a config reload; everything else is
-    /// theme-derived and fixed for the process's life.
+    /// `history_cap` is refreshed on a config reload, and the whole value is
+    /// rebuilt when the theme changes.
     limits: store::Limits,
     /// The notification model: toast stack, capped history, collapsed groups.
     store: store::Store,
+    /// Where the saved history is.
+    history_place: history::Place,
+    /// The thread that keeps history on disk. `None` until `BusReady`: a
+    /// second instance exits without that message, so it never opens the
+    /// database.
+    history: Option<history::History>,
     /// The toast surface's own view state (which card the pointer is in).
     toasts: modules::toast::Toasts,
     /// The notification centre's own view state — whether it is open, and
@@ -362,15 +411,21 @@ struct Daemon {
     windows: HashMap<window::Id, SurfaceRole>,
     /// The toast surface's Id, while one is mapped.
     toast_surface: Option<window::Id>,
-    /// The declared height the *currently mapped* toast surface was spawned
-    /// for. Compared against the stack's current height on every sync, so a
-    /// card arriving or leaving is noticed even though the surface's own Id
-    /// does not change on its own. See [`Daemon::sync_toast_surface`].
-    toast_surface_height: u32,
+    /// What the *currently mapped* toast surface was spawned for. Compared
+    /// against what the stack and the theme want on every sync, so a card
+    /// arriving or leaving is noticed even though the surface's own Id does
+    /// not change on its own. See [`Daemon::sync_toast_surface`].
+    toast_geometry: Option<surface::Geometry>,
+    /// The compositor closed the toast surface, so none is mapped until the
+    /// next notification, the centre opening, a recording or a screen being
+    /// removed.
+    /// Without this the stack's animation tick would ask again at once, and
+    /// with no screen left every new surface is closed too.
+    toast_surface_refused: bool,
     /// The centre surface, while one is mapped, and what it was spawned for.
     /// See [`Daemon::sync_centre_surface`].
     centre_surface: Option<CentreSurface>,
-    /// What the daemon knows about §6's `100% - 98px` clamp — measured once,
+    /// What the daemon knows about §8's `100% - 98px` clamp — measured once,
     /// from the compositor. See [`CentreClamp`].
     centre_clamp: CentreClamp,
     /// The session-bus connection, once [`dbus_worker_stream`] has one. Held
@@ -385,7 +440,7 @@ struct Daemon {
     /// both are `Some`.
     control_state: Option<dbus::SharedControlState>,
     /// Manual do-not-disturb (`io.nodetwo.Midgard.Notifications1.SetDnd`),
-    /// seeded from `notifications.toml`'s `dnd-default`.
+    /// seeded from the `dnd-default` setting.
     dnd_manual: bool,
     /// Auto-DND while saola-capture is recording. `effective_dnd = manual
     /// || recording` (AGENTS.md), and critical urgency bypasses the manual
@@ -408,32 +463,42 @@ struct Daemon {
 }
 
 impl Daemon {
-    /// The boot closure: load config, resolve limits, map **nothing**.
-    fn boot() -> (Self, Task<Message>) {
-        let theme = Theme::saola();
-        let config_path = config::NotificationsConfig::resolve_path();
-        let config = config::NotificationsConfig::load(config_path.as_deref());
+    /// The boot closure: resolve limits, map **nothing**.
+    fn boot(
+        theme: Arc<Theme>,
+        config_file: config::ConfigFile,
+        history_place: history::Place,
+    ) -> (Self, Task<Message>) {
+        let config = config_file.settings().config;
+        let config_warnings = config_file.settings().warnings.clone();
         tracing::info!(
-            ?config_path,
             dnd_default = config.dnd_default,
             history_cap = config.history_cap,
             critical_bypasses_dnd = config.critical_bypasses_dnd,
-            "ratatoskr: resolved notifications.toml"
+            "ratatoskr: resolved the [notifications] settings"
         );
 
         let limits = limits_from(&theme, &config);
+        let mut store = store::Store::new();
+        // `history-cap = 0` also deletes what earlier runs saved. Any other
+        // cap is applied when those entries have loaded.
+        store.trim_history(config.history_cap);
         let daemon = Self {
             dnd_manual: config.dnd_default,
             theme,
             config,
-            config_path,
+            config_warnings,
+            config_file,
             limits,
-            store: store::Store::new(),
+            store,
+            history_place,
+            history: None,
             toasts: modules::toast::Toasts::default(),
             centre: modules::centre::Centre::default(),
             windows: HashMap::new(),
             toast_surface: None,
-            toast_surface_height: 0,
+            toast_geometry: None,
+            toast_surface_refused: false,
             centre_surface: None,
             centre_clamp: CentreClamp::Unknown,
             connection: None,
@@ -447,6 +512,12 @@ impl Daemon {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle(message);
+        self.save_history();
+        task
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Shutdown(reason) => {
                 reason.log();
@@ -461,15 +532,36 @@ impl Daemon {
                 iced::exit()
             }
 
+            Message::Stop => {
+                self.save_history();
+                // Waits, for a limited time, until the history is on disk.
+                // Nothing else is left for this thread to do.
+                self.history = None;
+                iced::exit()
+            }
+
             Message::BusReady(connection, control_state) => {
                 self.connection = Some(connection);
                 self.control_state = Some(control_state);
                 // Seeds the fresh snapshot with whatever this daemon's
-                // state already is at this point (e.g. `dnd-default` from
-                // `notifications.toml`) — the first `get-property` a
+                // state already is at this point (e.g. `dnd-default`)
+                // — the first `get-property` a
                 // caller makes must not see stale zeroes.
-                self.sync_control_state()
+                let sync = self.sync_control_state();
+                // This message means that the control name is ours, so this is
+                // the only process that uses the database.
+                let load = match self.open_history() {
+                    // An error means that there is no usable database. The
+                    // thread has logged why.
+                    Some(rows) => Task::perform(rows, |rows| {
+                        Message::HistoryLoaded(rows.unwrap_or_default())
+                    }),
+                    None => Task::none(),
+                };
+                Task::batch([sync, load])
             }
+
+            Message::HistoryLoaded(rows) => self.on_history_loaded(rows),
 
             Message::Notify(request) => self.on_notify(request),
 
@@ -513,17 +605,19 @@ impl Daemon {
             // not a toast-only dismissal (`dismiss_toast` is that).
             Message::DismissAll => {
                 let ids = self.store.clear_all();
-                if ids.is_empty() {
+                // No ids does not mean that nothing changed: entries from
+                // earlier runs go too, and are owed no signal.
+                let emit = if ids.is_empty() {
                     Task::none()
                 } else {
-                    let emit = self.emit_closed(&ids, store::CloseReason::UserDismissed);
-                    Task::batch([
-                        emit,
-                        self.sync_toast_surface(),
-                        self.sync_centre_surface(),
-                        self.sync_control_state(),
-                    ])
-                }
+                    self.emit_closed(&ids, store::CloseReason::UserDismissed)
+                };
+                Task::batch([
+                    emit,
+                    self.sync_toast_surface(),
+                    self.sync_centre_surface(),
+                    self.sync_control_state(),
+                ])
             }
 
             Message::SetDnd(manual) => {
@@ -533,17 +627,29 @@ impl Daemon {
 
             Message::ToggleCentre => {
                 self.centre.toggle();
-                Task::batch([self.sync_centre_surface(), self.sync_control_state()])
+                Task::batch([
+                    self.sync_toast_surface(),
+                    self.sync_centre_surface(),
+                    self.sync_control_state(),
+                ])
             }
 
             Message::OpenCentre => {
                 self.centre.set_open(true);
-                Task::batch([self.sync_centre_surface(), self.sync_control_state()])
+                Task::batch([
+                    self.sync_toast_surface(),
+                    self.sync_centre_surface(),
+                    self.sync_control_state(),
+                ])
             }
 
             Message::CloseCentre => {
                 self.centre.set_open(false);
-                Task::batch([self.sync_centre_surface(), self.sync_control_state()])
+                Task::batch([
+                    self.sync_toast_surface(),
+                    self.sync_centre_surface(),
+                    self.sync_control_state(),
+                ])
             }
 
             Message::Centre(inner) => {
@@ -551,7 +657,7 @@ impl Daemon {
                 let action = self.centre.update(inner, &mut self.store, surface);
                 let emit = match action {
                     modules::centre::Action::None | modules::centre::Action::Close => Task::none(),
-                    // §6 dismissals from the centre are always
+                    // §8 dismissals from the centre are always
                     // user-dismissals: reason 2.
                     modules::centre::Action::Closed(ids) => {
                         self.emit_closed(&ids, store::CloseReason::UserDismissed)
@@ -587,11 +693,12 @@ impl Daemon {
                 ])
             }
 
-            // The compositor answered the measuring surface (see
-            // [`CentreMode::Measure`]). Nothing else in this daemon cares
-            // what size a surface was configured at — every other surface was
-            // spawned at a size this file chose.
+            // A surface is up: see `on_surface_sized`.
             Message::SurfaceSized(id, height) => self.on_surface_sized(id, height),
+
+            Message::SurfaceClosed(id) => self.on_surface_closed(id),
+
+            Message::OutputRemoved => self.on_output_removed(),
 
             Message::Toast(inner) => {
                 let now = Instant::now();
@@ -622,19 +729,27 @@ impl Daemon {
                 Task::batch([emit, self.sync_toast_surface()])
             }
 
-            Message::Config(config_watch::Message::Reloaded(config)) => {
-                tracing::info!(
-                    history_cap = config.history_cap,
-                    critical_bypasses_dnd = config.critical_bypasses_dnd,
-                    "ratatoskr: notifications.toml reloaded"
+            Message::Appearance(AppearanceEvent::Changed(theme)) => self.on_theme_changed(theme),
+
+            Message::Appearance(AppearanceEvent::Rejected { error, .. }) => {
+                tracing::warn!(
+                    error = %error,
+                    "ratatoskr: the selected theme cannot be used — keeping the current one"
                 );
-                // `dnd-default` is deliberately *not* re-applied: it seeds
-                // manual DND at boot, and silently flipping the user's live
-                // DND state because they edited an unrelated key would be a
-                // surprise. `history-cap` takes effect on the next push
-                // rather than retroactively trimming what is already held.
-                self.limits.history_cap = config.history_cap;
-                self.config = config;
+                Task::none()
+            }
+
+            Message::Config(midgard_config::Event::Changed(settings)) => {
+                self.on_settings_changed(settings)
+            }
+
+            // A broken edit, or a file that can no longer be followed: the
+            // running settings stay. The library does not repeat an error.
+            Message::Config(midgard_config::Event::Error(error)) => {
+                tracing::warn!(
+                    "ratatoskr: {}",
+                    config::refused_file_warning(&error, "keeping the current settings")
+                );
                 Task::none()
             }
 
@@ -647,6 +762,86 @@ impl Daemon {
         }
     }
 
+    /// Starts the history thread. The receiver gets what earlier runs saved.
+    /// `None` if the thread is already there.
+    fn open_history(&mut self) -> Option<oneshot::Receiver<store::SavedRows>> {
+        if self.history.is_some() {
+            return None;
+        }
+        let (history, rows) = history::History::start(self.history_place.clone());
+        self.history = Some(history);
+        Some(rows)
+    }
+
+    /// Passes on what the last message changed in history. In one place, after
+    /// every message, so that no path can forget it. Before the thread runs,
+    /// the store keeps the changes.
+    fn save_history(&mut self) {
+        if let Some(history) = &self.history {
+            for change in self.store.take_changes() {
+                history.send(change);
+            }
+        }
+    }
+
+    /// The entries of earlier runs have been read from disk.
+    fn on_history_loaded(&mut self, rows: store::SavedRows) -> Task<Message> {
+        self.store
+            .restore(rows, SystemTime::now(), self.limits.history_cap);
+        tracing::info!(
+            entries = self.store.history().len(),
+            "ratatoskr: history loaded"
+        );
+        Task::batch([self.sync_centre_surface(), self.sync_control_state()])
+    }
+
+    /// The `[notifications]` table changed while the daemon runs.
+    ///
+    /// `dnd-default` is deliberately *not* re-applied: it seeds manual DND at
+    /// start-up, and silently flipping the user's live DND state because they
+    /// edited the file would be a surprise. A lower `history-cap` trims history
+    /// at once, so an open centre and `NotificationCount` follow. No
+    /// `NotificationClosed` is sent for a trimmed entry, the same as when a new
+    /// notification pushes one out.
+    fn on_settings_changed(&mut self, settings: config::Settings) -> Task<Message> {
+        for warning in config::new_warnings(&self.config_warnings, &settings.warnings) {
+            tracing::warn!("ratatoskr: {warning}");
+        }
+        self.config_warnings = settings.warnings;
+
+        let config = settings.config;
+        tracing::info!(
+            history_cap = config.history_cap,
+            critical_bypasses_dnd = config.critical_bypasses_dnd,
+            "ratatoskr: settings reloaded"
+        );
+        self.limits.history_cap = config.history_cap;
+        self.config = config;
+        self.store.trim_history(config.history_cap);
+        // Both are no-ops when nothing was trimmed.
+        Task::batch([self.sync_centre_surface(), self.sync_control_state()])
+    }
+
+    /// The Midgard theme or the light/dark mode changed. Text sizes and
+    /// motion come from the theme, so the store's limits and both surfaces'
+    /// declared heights have to follow. Colors need nothing: the next `view`
+    /// reads the new theme.
+    fn on_theme_changed(&mut self, theme: Arc<Theme>) -> Task<Message> {
+        // The watcher's first event usually repeats the theme the daemon
+        // already has.
+        if theme == self.theme {
+            return Task::none();
+        }
+        tracing::info!(
+            theme = %theme.id,
+            mode = ?theme.mode,
+            "ratatoskr: theme changed"
+        );
+        self.theme = theme;
+        self.limits = limits_from(&self.theme, &self.config);
+        Task::batch([self.sync_toast_surface(), self.sync_centre_surface()])
+    }
+
     /// One `Notify` call, all the way from parsed request to a card on
     /// screen. The exact call sequence Stage 4's handoff specifies —
     /// [`Self::push_notification`] is the shared tail Stage 8's capture
@@ -654,7 +849,7 @@ impl Daemon {
     fn on_notify(&mut self, request: NotifyRequest) -> Task<Message> {
         let now = Instant::now();
         let replaces_id = request.replaces_id;
-        let notification = request.into_notification(now);
+        let notification = request.into_notification(SystemTime::now());
         self.push_notification(notification, replaces_id, now)
     }
 
@@ -664,7 +859,8 @@ impl Daemon {
     /// Stage 8's ordering guarantee ("the recording-finished toast shows
     /// after DND lifts"). See `modules::capture_bridge`'s module doc
     /// comment for why `Error` folds into the same "recording ended"
-    /// transition as `RecordingFinished`.
+    /// transition as `RecordingFinished`. Every arm that changes the
+    /// recording state also syncs the toast surface.
     fn on_capture_bridge(&mut self, event: modules::capture_bridge::Message) -> Task<Message> {
         use modules::capture_bridge::Message as CaptureEvent;
 
@@ -672,7 +868,7 @@ impl Daemon {
             CaptureEvent::RecordingStarted { kind } => {
                 let state = self.recording.on_started();
                 self.set_recording(state, Some(&kind));
-                self.sync_control_state()
+                Task::batch([self.sync_toast_surface(), self.sync_control_state()])
             }
             CaptureEvent::RecordingFinished { path } => {
                 let state = self.recording.on_finished();
@@ -699,15 +895,18 @@ impl Daemon {
                          recording was active — the auto-DND leak guard cleared it"
                     );
                 }
-                self.sync_control_state()
+                Task::batch([self.sync_toast_surface(), self.sync_control_state()])
             }
         }
     }
 
     /// The one place [`Self::recording`]/[`Self::recording_dnd`] are
-    /// written. `kind` is `Some` only for a `RecordingStarted` transition
-    /// (purely for the log line below; nothing branches on it) and `None`
-    /// for every other caller. A no-op (no log line) when the transition
+    /// written. The caller then syncs the toast surface, itself or through
+    /// [`Self::push_capture_toast`].
+    ///
+    /// `kind` is `Some` only for a `RecordingStarted` transition (purely for
+    /// the log line below; nothing branches on it) and `None` for every other
+    /// caller. A no-op (no log line) when the transition
     /// doesn't actually change whether auto-DND is active — `on_finished`/
     /// `on_vanished` are both idempotent by design (see
     /// `modules::capture_bridge::RecordingState`'s doc comment), and a
@@ -755,7 +954,7 @@ impl Daemon {
             expire_timeout: -1,
             transient: false,
             resident: false,
-            posted_at: now,
+            posted_at: SystemTime::now(),
         };
         self.push_notification(notification, 0, now)
     }
@@ -786,6 +985,12 @@ impl Daemon {
         // environment this daemon's manual testing runs in (see the Stage 5
         // handoff's "pixels" section).
         let action_count = notification.actions.len();
+        // Where the card under the pointer is in the stack, to find it again
+        // if it changes its id below.
+        let hovered = self.toasts.hovered().and_then(|id| {
+            let at = self.store.toasts().iter();
+            at.map(|toast| toast.notification.id).position(|t| t == id)
+        });
         let effect = self
             .store
             .notify(notification, replaces_id, suppress, now, &self.limits);
@@ -797,24 +1002,33 @@ impl Daemon {
             "ratatoskr: notification stored"
         );
 
-        // Style guide §6: a replaced card "resets the clock" — and a reset
-        // stopwatch is a *running* one. If the pointer is sitting still on
-        // that card, no further `Hovered` will ever arrive (the pointer did
-        // not move, so it never re-entered anything), so the card would
-        // silently resume counting down under a hovering pointer. Re-pausing
-        // whatever the pointer is on closes that hole; `pause_toast` is a
-        // no-op for an id that is not on screen or is already paused.
+        // The same app's next notification takes over its card under a new
+        // id, and the pointer is still on that card.
+        if effect == store::NotifyEffect::SameAppReplacedToast
+            && let Some(toast) = hovered.and_then(|at| self.store.toasts().get(at))
+        {
+            self.toasts.follow_hover(toast.notification.id);
+        }
+        // A replaced card keeps its pause (see `store::Stopwatch::restart`).
+        // This covers a card that is new to the stack under the hovered id.
+        // A no-op for an id that is not on screen. If the height changes,
+        // `sync_toast_surface` releases the hover again below.
         if let Some(hovered) = self.toasts.hovered() {
-            self.store.pause_toast(hovered, now);
+            self.store.pause_toast(hovered, now, &self.limits);
         }
 
-        // Both surfaces. A push always lands in history — even one
-        // suppressed by do-not-disturb, which touches the toast stack not at
-        // all — so an open centre has just grown a row and needs to be
-        // respawned a card taller. This is the one path that changes the
-        // centre's height without the user touching the centre. It is also
-        // the one path `NotificationCount` (history length) grows from —
-        // `sync_control_state` picks that up here, and (via
+        // A new card is a new reason to ask for a toast surface.
+        self.toast_surface_refused = false;
+
+        // Both surfaces. A push always lands in history, even one
+        // suppressed by do-not-disturb (which adds nothing to the stack, though
+        // a `replaces_id` update still changes the toast it names), so an open
+        // centre may have grown a row and need to be respawned a card
+        // taller. A changed setting, a changed theme and
+        // the end of the history load can also change the centre's height
+        // without the user touching it; each of those syncs it too.
+        // `NotificationCount` (history length) grows only here and when
+        // history has loaded. `sync_control_state` picks that up, and (via
         // `on_capture_bridge` calling `set_recording` before a capture-native
         // toast reaches this function) any `DndActive` change that happened
         // in the same event is folded into the same emission.
@@ -831,10 +1045,12 @@ impl Daemon {
     /// never registered and falls through to the empty arm.
     fn view(&self, id: window::Id) -> Element<'_, Message> {
         match self.windows.get(&id) {
-            Some(SurfaceRole::Toasts) => self
-                .toasts
-                .view(&self.theme, &self.store, Instant::now())
-                .map(Message::Toast),
+            Some(SurfaceRole::Toasts) => padded(
+                self.surface_geometry(id),
+                self.toasts
+                    .view(&self.theme, &self.store, Instant::now())
+                    .map(Message::Toast),
+            ),
             Some(SurfaceRole::Centre) => {
                 // A measuring surface paints nothing on purpose: it exists
                 // only to be told how tall it was allowed to be, and it
@@ -848,63 +1064,56 @@ impl Daemon {
                 ) {
                     return Space::new().into();
                 }
-                self.centre
-                    .view(&self.theme, &self.store, self.dnd_manual)
-                    .map(Message::Centre)
+                let max_height = match self.centre_clamp {
+                    CentreClamp::Measured(max) => Some(max),
+                    CentreClamp::Unknown | CentreClamp::Unavailable => None,
+                };
+                padded(
+                    self.surface_geometry(id),
+                    self.centre
+                        .view(&self.theme, &self.store, self.dnd_manual, max_height)
+                        .map(Message::Centre),
+                )
             }
             None => Space::new().into(),
         }
     }
 
     /// Independent workers, batched: the D-Bus bridge, the toast stack's
-    /// gated animation tick, and the `notifications.toml` watcher.
+    /// gated animation tick, the surfaces that close, the screens that are
+    /// removed, and the `config.toml` watcher.
     fn subscription(&self) -> Subscription<Message> {
-        let config = match &self.config_path {
-            Some(path) => config_watch::subscription(path).map(Message::Config),
-            // No config directory resolved at all — there is no file to
-            // watch, and defaults stand for the whole run.
-            None => Subscription::none(),
-        };
+        let config = self.config_file.subscription().map(Message::Config);
 
-        // Only while a measuring surface is actually up. Gating it here means
-        // the daemon can never learn a clamp off a `Hug` surface — whose
-        // configured height is simply the height this file asked for, and
-        // recording *that* as the clamp would freeze the centre at whatever
-        // it happened to be the first time it opened.
-        let surface_size = if matches!(
-            self.centre_surface,
-            Some(CentreSurface {
-                mode: CentreMode::Measure,
-                ..
-            })
-        ) {
-            iced::event::listen_with(|event, _status, id| match event {
-                iced::Event::Window(window::Event::Opened { size, .. })
-                | iced::Event::Window(window::Event::Resized(size)) => Some(Message::SurfaceSized(
-                    id,
-                    size.height.round().max(0.0) as u32,
-                )),
-                _ => None,
-            })
-        } else {
-            Subscription::none()
-        };
+        // Every surface's size is heard: `on_surface_sized` sets the input
+        // region from it. Only a `Measure` surface can teach a clamp, which
+        // that function checks — a `Hug` surface's size is simply the size
+        // this file asked for.
+        let surface_size = iced::event::listen_with(|event, _status, id| match event {
+            iced::Event::Window(window::Event::Opened { size, .. })
+            | iced::Event::Window(window::Event::Resized(size)) => Some(Message::SurfaceSized(
+                id,
+                size.height.round().max(0.0) as u32,
+            )),
+            _ => None,
+        });
 
         Subscription::batch([
             Subscription::run(dbus_worker_stream),
             modules::capture_bridge::subscription().map(Message::CaptureBridge),
-            self.toasts
-                .subscription(&self.theme, &self.store)
-                .map(Message::Toast),
+            self.toasts.subscription(&self.store).map(Message::Toast),
             self.centre.subscription().map(Message::Centre),
+            midgard::live::subscription().map(Message::Appearance),
             surface_size,
+            iced::window::close_events().map(Message::SurfaceClosed),
+            Subscription::run(outputs::removals).map(|()| Message::OutputRemoved),
             config,
         ])
     }
 
     /// One `Theme` for every surface — no per-surface palette.
     fn theme(&self, _id: window::Id) -> iced::Theme {
-        saola_theme::to_iced_theme(&self.theme)
+        midgard::to_iced_theme(&self.theme, Chrome::Shell)
     }
 
     /// See `run_daemon`'s `.style(..)` comment: this must be transparent.
@@ -950,12 +1159,12 @@ impl Daemon {
     ///
     /// A layer-shell surface with `events_transparent: false` — which the
     /// toast surface must be, since a card is clickable — takes pointer input
-    /// across its **entire** declared area, drawn or not. A surface left
-    /// sized for three cards while one is showing would silently swallow
-    /// every click in the empty space below that card, which is most of the
-    /// time. Respawning at exactly `modules::toast::stack_height`'s answer
-    /// for the current stack keeps the clickable footprint equal to the
-    /// painted one.
+    /// across its input region, drawn or not. A surface left sized for three
+    /// cards while one is showing would silently swallow every click in the
+    /// empty space below that card, which is most of the time. Respawning at
+    /// `modules::toast::stack_height`'s answer for the current stack, with the
+    /// input region narrowed to it ([`Self::on_surface_sized`]), keeps the
+    /// clickable footprint equal to the cards'.
     ///
     /// The respawn is invisible: the surface holds no keyboard focus, and no
     /// animation state lives on it (every stopwatch is in [`store::Store`],
@@ -963,41 +1172,123 @@ impl Daemon {
     ///
     /// Keyed on *height* rather than card count because Stage 6's action
     /// pills make two stacks of the same length different heights.
+    ///
+    /// # Nothing is shown while the centre is open or the screen is recorded
+    ///
+    /// Both surfaces sit in the same corner of the same layer, so a toast
+    /// would show around the centre's rounded corners. A toast on screen
+    /// during a recording would be in the recording. In both cases the
+    /// surface is unmapped and the stack is left alone: no card is dismissed,
+    /// the clocks keep running, and what is still there afterwards is shown
+    /// again. Every path that opens or closes the centre, or starts or ends a
+    /// recording, has to call this.
     fn sync_toast_surface(&mut self) -> Task<Message> {
-        let needed = modules::toast::stack_height(&self.theme, self.store.toasts());
+        let needed = if self.centre.is_open() || self.recording_dnd {
+            // An unmapped surface sends no `Unhovered`, so without this a
+            // hovered card would stay paused for good.
+            self.toasts.release_hover(&mut self.store, Instant::now());
+            // The stack is shown again afterwards, whatever happened to the
+            // surface before.
+            self.toast_surface_refused = false;
+            None
+        } else if self.toast_surface_refused {
+            None
+        } else {
+            match modules::toast::stack_height(&self.theme, self.store.toasts()) {
+                0 => None,
+                height => Some(surface::toast(&self.theme, height)),
+            }
+        };
         tracing::debug!(
             cards = self.store.toasts().len(),
-            needed,
+            ?needed,
             mapped = ?self.toast_surface,
-            mapped_height = self.toast_surface_height,
+            mapped_geometry = ?self.toast_geometry,
             "ratatoskr: toast surface sync"
         );
 
-        match (self.toast_surface, needed) {
-            (None, 0) => Task::none(),
-            (None, height) => {
-                let settings = toast_surface_settings(&self.theme, height);
-                let (id, task) = self.spawn_surface(SurfaceRole::Toasts, settings);
-                self.toast_surface = Some(id);
-                self.toast_surface_height = height;
-                task
-            }
-            (Some(id), 0) => {
-                self.toast_surface = None;
-                self.toast_surface_height = 0;
+        // Already mapped at the right size, or rightly not mapped.
+        if needed == self.toast_geometry {
+            return Task::none();
+        }
+        self.toast_geometry = needed;
+
+        let remove = match self.toast_surface.take() {
+            Some(id) => {
+                // A removed surface sends no `Unhovered`, and the card may
+                // not be under the pointer on the new one. If it is, the new
+                // surface's own hover-enter pauses it again.
+                self.toasts.release_hover(&mut self.store, Instant::now());
                 self.remove_surface(id)
             }
-            (Some(id), height) if height != self.toast_surface_height => {
-                self.toast_surface_height = height;
-                let remove = self.remove_surface(id);
-                let settings = toast_surface_settings(&self.theme, height);
-                let (new_id, spawn) = self.spawn_surface(SurfaceRole::Toasts, settings);
-                self.toast_surface = Some(new_id);
-                Task::batch([remove, spawn])
-            }
-            // Already mapped at the right size.
-            _ => Task::none(),
+            None => Task::none(),
+        };
+        let Some(geometry) = needed else {
+            return remove;
+        };
+        let settings = toast_surface_settings(geometry);
+        let (id, spawn) = self.spawn_surface(SurfaceRole::Toasts, settings);
+        self.toast_surface = Some(id);
+        Task::batch([remove, spawn])
+    }
+
+    /// A surface is gone.
+    ///
+    /// # Telling the compositor's closes from our own (teaching note)
+    ///
+    /// `iced_layershell` sends `window::Event::Closed` for both: a removal we
+    /// asked for and a `closed` event from the compositor run the same code
+    /// in `layershellev`. But [`Self::sync_toast_surface`] and
+    /// [`Self::sync_centre_surface`] forget an id before they ask for its
+    /// removal, so an id that is still the live one was not closed by us.
+    /// Every other id is a surface we removed or already replaced.
+    ///
+    /// A surface on a screen that is removed sends no such event at all (see
+    /// [`outputs`]).
+    fn on_surface_closed(&mut self, id: window::Id) -> Task<Message> {
+        if self.centre_surface.is_some_and(|surface| surface.id == id) {
+            tracing::info!("ratatoskr: the compositor closed the notification centre");
+            self.windows.remove(&id);
+            self.centre_surface = None;
+            self.centre.set_open(false);
+            return Task::batch([self.sync_toast_surface(), self.sync_control_state()]);
         }
+        if self.toast_surface == Some(id) {
+            tracing::info!("ratatoskr: the compositor closed the toast surface");
+            self.windows.remove(&id);
+            self.toast_surface = None;
+            self.toast_geometry = None;
+            self.toast_surface_refused = true;
+            // A surface that is gone sends no `Unhovered`.
+            self.toasts.release_hover(&mut self.store, Instant::now());
+        }
+        Task::none()
+    }
+
+    /// A screen was removed. Which surfaces were on it cannot be asked, so
+    /// the centre is closed and the toast surface is mapped afresh, on a
+    /// screen that is still there.
+    fn on_output_removed(&mut self) -> Task<Message> {
+        tracing::info!(
+            centre_open = self.centre.is_open(),
+            "ratatoskr: a screen was removed"
+        );
+        self.centre.set_open(false);
+        self.toast_surface_refused = false;
+        let remove = match self.toast_surface.take() {
+            Some(id) => {
+                self.toast_geometry = None;
+                self.toasts.release_hover(&mut self.store, Instant::now());
+                self.remove_surface(id)
+            }
+            None => Task::none(),
+        };
+        Task::batch([
+            remove,
+            self.sync_centre_surface(),
+            self.sync_toast_surface(),
+            self.sync_control_state(),
+        ])
     }
 
     /// The mode the centre surface *should* be in right now, given the model
@@ -1007,26 +1298,24 @@ impl Daemon {
         if !self.centre.is_open() {
             return None;
         }
-        Some(match self.centre_clamp {
-            CentreClamp::Unknown => CentreMode::Measure,
-            CentreClamp::Measured(max) => CentreMode::Hug(modules::centre::surface_height(
-                &self.theme,
-                &modules::centre::group_history(&self.store),
-                Some(max),
-            )),
-            CentreClamp::Unavailable => CentreMode::Hug(modules::centre::surface_height(
-                &self.theme,
-                &modules::centre::group_history(&self.store),
-                None,
-            )),
-        })
+        let max = match self.centre_clamp {
+            CentreClamp::Unknown => return Some(CentreMode::Measure),
+            CentreClamp::Measured(max) => Some(max),
+            CentreClamp::Unavailable => None,
+        };
+        let height = modules::centre::surface_height(
+            &self.theme,
+            &modules::centre::group_history(&self.store),
+            max,
+        );
+        Some(CentreMode::Hug(surface::centre(&self.theme, height, max)))
     }
 
     /// Map, resize, or unmap the centre surface so its declared size always
     /// matches what the centre actually draws — [`Self::sync_toast_surface`]'s
     /// twin, and the same unmap-then-respawn dance for the same reason (a
     /// layer-shell surface takes pointer input across its whole declared
-    /// area, so the declared area has to equal the painted one).
+    /// area unless told otherwise, so the clickable area follows the content).
     ///
     /// # What a respawn costs here, and why it is still the right trade
     /// (teaching note)
@@ -1079,11 +1368,38 @@ impl Daemon {
         task
     }
 
-    /// The compositor configured a surface at some size. The only surface
-    /// this daemon does not already know the size of is the centre's
-    /// [`CentreMode::Measure`] surface — see [`CentreClamp`] for what the
-    /// answer means and why it is asked for this way.
+    /// What the surface `id` was spawned for, if it draws anything.
+    fn surface_geometry(&self, id: window::Id) -> Option<surface::Geometry> {
+        if self.toast_surface == Some(id) {
+            return self.toast_geometry;
+        }
+        match self.centre_surface {
+            Some(CentreSurface {
+                id: centre,
+                mode: CentreMode::Hug(geometry),
+            }) if centre == id => Some(geometry),
+            _ => None,
+        }
+    }
+
+    /// The compositor configured a surface at some size.
+    ///
+    /// For a surface that draws something, this is the first moment it is
+    /// sure to exist, so its input region is narrowed to the content here: the
+    /// band around it, where the shadow is, lets clicks through to the window
+    /// below.
+    ///
+    /// The only surface this daemon does not already know the size of is the
+    /// centre's [`CentreMode::Measure`] surface — see [`CentreClamp`] for what
+    /// the answer means and why it is asked for this way.
     fn on_surface_sized(&mut self, id: window::Id, height: u32) -> Task<Message> {
+        if let Some(geometry) = self.surface_geometry(id) {
+            let (x, y, width, height) = geometry.input_rect();
+            return Task::done(Message::SetInputRegion {
+                id,
+                callback: ActionCallback::new(move |region| region.add(x, y, width, height)),
+            });
+        }
         let Some(surface) = self.centre_surface else {
             return Task::none();
         };
@@ -1097,7 +1413,7 @@ impl Daemon {
                 popover_top = self.theme.sizes.popover_top,
                 screen_edge = self.theme.sizes.shell_edge_gap,
                 "ratatoskr: the compositor measured the notification centre's maximum \
-                 height (style guide §6's `100% - 98px`)"
+                 height (style guide §8's `100% - 98px`)"
             );
             CentreClamp::Measured(height)
         } else {
@@ -1135,8 +1451,8 @@ impl Daemon {
     /// logic) testable without a `Daemon` at all.
     fn control_state_snapshot(&self) -> dbus::ControlState {
         dbus::ControlState {
-            // `history()`'s length is bounded by `notifications.toml`'s
-            // `history-cap`, which is itself a small human-chosen number
+            // `history()`'s length is bounded by the `history-cap`
+            // setting, which is itself a small human-chosen number
             // (`usize`, config.rs) — `unwrap_or(u32::MAX)` is a saturating
             // fallback for a cap nobody would sanely configure, not a path
             // this crate expects to exercise.
@@ -1147,9 +1463,9 @@ impl Daemon {
         }
     }
 
-    /// Pushes [`Self::control_state_snapshot`] into the shared snapshot
-    /// [`dbus::ControlService`]'s property getters read, and emits
-    /// `PropertiesChanged` for whichever properties actually changed. A
+    /// Stores [`Self::control_state_snapshot`] in the shared snapshot
+    /// [`dbus::ControlService`]'s property getters read, at once, and returns
+    /// a task that emits `PropertiesChanged` for whichever properties changed. A
     /// no-op — cheaply, before any `Task` is spawned — until `BusReady` has
     /// arrived (see [`Self::control_state`]'s doc comment), and every call
     /// site above is a message arm that can plausibly change one of the
@@ -1159,28 +1475,30 @@ impl Daemon {
     /// (`DndActive`), and every centre open/close path, including Escape
     /// and focus-loss (`CentreOpen`).
     fn sync_control_state(&self) -> Task<Message> {
-        let (Some(connection), Some(state)) = (self.connection.clone(), self.control_state.clone())
-        else {
+        let Some(state) = self.control_state.as_ref() else {
             return Task::none();
         };
 
-        let new = self.control_state_snapshot();
+        // Stored here and not in the task below: see `store_control_state`.
+        let changed = dbus::store_control_state(state, self.control_state_snapshot());
+        if changed.is_empty() {
+            return Task::none();
+        }
+        tracing::debug!(
+            ?changed,
+            "ratatoskr: io.nodetwo.Midgard.Notifications1 properties changed"
+        );
+
+        let Some(connection) = self.connection.clone() else {
+            return Task::none();
+        };
         Task::future(async move {
-            match dbus::sync_control_state(&connection, &state, new).await {
-                Ok(changed) if !changed.is_empty() => {
-                    tracing::debug!(
-                        ?changed,
-                        "ratatoskr: io.nodetwo.Midgard.Notifications1 properties changed"
-                    );
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "ratatoskr: could not emit PropertiesChanged for \
-                         io.nodetwo.Midgard.Notifications1"
-                    );
-                }
+            if let Err(err) = dbus::announce_control_state(&connection, &changed).await {
+                tracing::warn!(
+                    error = %err,
+                    "ratatoskr: could not emit PropertiesChanged for \
+                     io.nodetwo.Midgard.Notifications1"
+                );
             }
         })
         .discard()
@@ -1256,15 +1574,36 @@ impl Daemon {
     }
 }
 
+/// A surface's content, inset from its edges by the band its shadow needs.
+fn padded(
+    geometry: Option<surface::Geometry>,
+    content: Element<'_, Message>,
+) -> Element<'_, Message> {
+    let band = geometry
+        .map(|geometry| geometry.padding)
+        .unwrap_or_default();
+    container(content)
+        .padding(iced::Padding {
+            top: band.top as f32,
+            right: band.right as f32,
+            bottom: band.bottom as f32,
+            left: band.left as f32,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
 /// The theme-and-config values `store.rs` works from. Built at boot, and its
 /// `history_cap` refreshed on every config reload; see [`store::Limits`] for
 /// what each one bounds.
 fn limits_from(theme: &Theme, config: &config::NotificationsConfig) -> store::Limits {
     store::Limits {
         icon_tile: theme.sizes.icon_tile,
-        toast_idle_ms: theme.motion.toast_idle,
+        toast_idle_ms: BEHAVIOUR.toast_idle,
         toast_envelope_ms: modules::toast::envelope(theme).as_millis() as u32,
-        toast_max_stack: usize::from(theme.motion.toast_max_stack),
+        toast_entrance_ms: theme.motion.toast_in.duration,
+        toast_max_stack: usize::from(BEHAVIOUR.toast_max_stack),
         history_cap: config.history_cap,
     }
 }
@@ -1286,6 +1625,9 @@ fn limits_from(theme: &Theme, config: &config::NotificationsConfig) -> store::Li
 enum Message {
     /// The daemon should stop, and why.
     Shutdown(ShutdownReason),
+    /// SIGTERM or SIGINT. Sent by [`relay`] after every call that was
+    /// accepted, so those are all handled by now.
+    Stop,
     /// [`dbus_worker_stream`] is serving, and here is the connection it
     /// serves on plus the live control-state snapshot [`dbus::ControlService`]
     /// reads from — stored so `update` can emit signals (and property
@@ -1320,14 +1662,22 @@ enum Message {
     /// Wraps [`modules::centre::Message`] — the centre's group toggles,
     /// dismissals, DND toggle, Escape and focus loss.
     Centre(modules::centre::Message),
-    /// The compositor configured a surface at a size this daemon did not
-    /// choose. Only the centre's [`CentreMode::Measure`] surface is ever in
-    /// that position; carries the surface's id and its configured height in
-    /// logical pixels. See [`CentreClamp`].
+    /// The compositor configured a surface: its id and its height in logical
+    /// pixels. See [`Daemon::on_surface_sized`].
     SurfaceSized(window::Id, u32),
-    /// Wraps [`config_watch::Message`] — `notifications.toml` changed on disk
-    /// and reparsed.
-    Config(config_watch::Message),
+    /// A surface is gone. `iced_layershell` sends this for our own removals
+    /// too. See [`Daemon::on_surface_closed`].
+    SurfaceClosed(window::Id),
+    /// A screen was removed (see [`outputs`]).
+    OutputRemoved,
+    /// The history thread has read what earlier runs saved. Empty if there is
+    /// no usable database.
+    HistoryLoaded(store::SavedRows),
+    /// The theme watcher reported a new theme, or refused one.
+    Appearance(AppearanceEvent),
+    /// The `[notifications]` table of `config.toml` changed, or the file has a
+    /// new error.
+    Config(midgard_config::Event<config::Settings>),
 }
 
 /// One `Notify` call with everything already resolved except the moment it
@@ -1341,8 +1691,8 @@ enum Message {
 /// puts it on a `tokio` worker thread, where a slow filesystem costs a late
 /// toast rather than a stalled frame.
 ///
-/// `posted_at` is the one field left unset, because `Instant::now()` is read
-/// in `update` and nowhere else — see [`NotifyRequest::into_notification`].
+/// `posted_at` is the one field left unset, because the clock is read in
+/// `update` and nowhere else — see [`NotifyRequest::into_notification`].
 #[derive(Debug, Clone)]
 struct NotifyRequest {
     id: u32,
@@ -1360,7 +1710,7 @@ struct NotifyRequest {
 }
 
 impl NotifyRequest {
-    fn into_notification(self, now: Instant) -> store::Notification {
+    fn into_notification(self, posted_at: SystemTime) -> store::Notification {
         store::Notification {
             id: self.id,
             app_name: self.app_name,
@@ -1373,7 +1723,7 @@ impl NotifyRequest {
             expire_timeout: self.expire_timeout,
             transient: self.transient,
             resident: self.resident,
-            posted_at: now,
+            posted_at,
         }
     }
 }
@@ -1445,10 +1795,10 @@ impl ShutdownReason {
 /// handle closes the socket and tears down every object the `ObjectServer`
 /// holds. zbus dispatches each inbound method call on its own task, so
 /// nothing here has to *poll* the connection — but something has to keep it
-/// in scope. Looping on `events_rx.next()` does exactly that, and does useful
+/// in scope. The loop in [`relay`] does exactly that, and does useful
 /// work at the same time. `events_tx` is never dropped (a clone lives inside
 /// each served interface for as long as the object server does), so on the
-/// happy path this loop never ends.
+/// happy path this loop ends only when a signal asks the daemon to stop.
 ///
 /// Stage 3's `dbus::run` parked on `std::future::pending()` here and called
 /// `std::process::exit(0)` for the second-instance case. Both are gone: a
@@ -1477,7 +1827,11 @@ fn dbus_worker_stream() -> impl Stream<Item = Message> {
         // with `try_send` (a bus reply is never blocked on this loop keeping
         // up — see `dbus.rs`), so a full channel degrades to a logged,
         // dropped event rather than backing method calls up.
-        let (events_tx, mut events_rx) = mpsc::channel::<dbus::DaemonEvent>(8);
+        let (events_tx, events_rx) = mpsc::channel::<dbus::DaemonEvent>(8);
+
+        // Before the names are claimed, so that no call is accepted while a
+        // signal would still end the process at once.
+        let stop = stop::Signals::catch().first();
 
         match dbus::serve(&connection, events_tx).await {
             Ok(dbus::ServeOutcome::Serving {
@@ -1510,61 +1864,13 @@ fn dbus_worker_stream() -> impl Stream<Item = Message> {
                     return;
                 }
 
-                // Read once, here, rather than per event: `parse_hints` needs
-                // the icon-tile size to downsample a decoded image to, and
-                // this worker has no access to `Daemon`'s own `Theme`.
-                // `Theme::saola()` is a constant of the design system, so the
-                // two can never disagree.
-                let icon_tile = Theme::saola().sizes.icon_tile;
+                // `parse_hints` downsamples a decoded image to the icon tile.
+                // Layout sizes are the same in every theme, so this worker
+                // needs no live theme.
+                let icon_tile = SIZES.icon_tile;
 
-                while let Some(event) = events_rx.next().await {
-                    let message = match event {
-                        dbus::DaemonEvent::Notify {
-                            id,
-                            replaces_id,
-                            app_name,
-                            app_icon,
-                            summary,
-                            body,
-                            actions,
-                            hints,
-                            expire_timeout,
-                        } => {
-                            let plain = dbus::hints_to_plain(&hints);
-                            let parsed = store::parse_hints(&plain, &app_icon, icon_tile);
-                            Message::Notify(NotifyRequest {
-                                id,
-                                replaces_id,
-                                app_name,
-                                app_icon,
-                                // Clients send Pango markup regardless of what
-                                // `GetCapabilities` advertises, so it is
-                                // stripped on the way in rather than rendered
-                                // as literal angle brackets.
-                                summary: store::strip_markup(&summary),
-                                body: store::strip_markup(&body),
-                                actions: unpack_actions(&actions),
-                                urgency: parsed.urgency,
-                                image: parsed.image,
-                                expire_timeout,
-                                transient: parsed.transient,
-                                resident: parsed.resident,
-                            })
-                        }
-                        dbus::DaemonEvent::CloseNotification { id } => {
-                            Message::CloseNotification(id)
-                        }
-                        dbus::DaemonEvent::ToggleCentre => Message::ToggleCentre,
-                        dbus::DaemonEvent::OpenCentre => Message::OpenCentre,
-                        dbus::DaemonEvent::CloseCentre => Message::CloseCentre,
-                        dbus::DaemonEvent::SetDnd { manual } => Message::SetDnd(manual),
-                        dbus::DaemonEvent::DismissAll => Message::DismissAll,
-                        dbus::DaemonEvent::Dismiss { id } => Message::Dismiss(id),
-                    };
-                    if sender.send(message).await.is_err() {
-                        break;
-                    }
-                }
+                let leave = dbus::release_names(&connection);
+                relay(events_rx, sender, icon_tile, stop, leave).await;
             }
             Ok(dbus::ServeOutcome::AlreadySecondInstance) => {
                 // Same reasoning as the connect-failure arm above: an
@@ -1586,8 +1892,111 @@ fn dbus_worker_stream() -> impl Stream<Item = Message> {
     })
 }
 
+/// How long [`relay`] waits for one more accepted call before it takes it that
+/// there is none. A call that was read before the names were given up may
+/// still be on its way through `zbus`.
+const QUIET: Duration = Duration::from_millis(100);
+
+/// The longest that giving up the names, and then handing over the last calls,
+/// may each take. A caller that ignores the lost name must not delay the stop.
+const LAST_CALLS_LIMIT: Duration = Duration::from_secs(1);
+
+/// Passes what the bus interfaces accepted on to `update`, until `stop` ends.
+/// Then it runs `leave`, which gives up the names, passes on what is left and
+/// sends [`Message::Stop`] after it.
+async fn relay(
+    mut events: mpsc::Receiver<dbus::DaemonEvent>,
+    mut sender: mpsc::Sender<Message>,
+    icon_tile: f32,
+    stop: impl Future<Output = ()>,
+    leave: impl Future<Output = ()>,
+) {
+    let mut stop = std::pin::pin!(stop);
+    loop {
+        let event = tokio::select! {
+            () = &mut stop => break,
+            event = events.next() => event,
+        };
+        let Some(event) = event else { return };
+        if sender.send(to_message(event, icon_tile)).await.is_err() {
+            return;
+        }
+    }
+
+    let _ = tokio::time::timeout(LAST_CALLS_LIMIT, leave).await;
+    let last_calls = async {
+        while let Ok(Some(event)) = tokio::time::timeout(QUIET, events.next()).await {
+            if sender.send(to_message(event, icon_tile)).await.is_err() {
+                break;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(LAST_CALLS_LIMIT, last_calls).await;
+    let _ = sender.send(Message::Stop).await;
+}
+
+/// What `update` is told about one accepted call.
+fn to_message(event: dbus::DaemonEvent, icon_tile: f32) -> Message {
+    match event {
+        dbus::DaemonEvent::Notify {
+            id,
+            replaces_id,
+            app_name,
+            app_icon,
+            summary,
+            body,
+            actions,
+            hints,
+            expire_timeout,
+        } => {
+            let plain = dbus::hints_to_plain(&hints);
+            let parsed = store::parse_hints(&plain, &app_icon, icon_tile);
+            Message::Notify(NotifyRequest {
+                id,
+                replaces_id,
+                app_name,
+                app_icon,
+                // Clients send Pango markup regardless of what
+                // `GetCapabilities` advertises, so it is
+                // stripped on the way in rather than rendered
+                // as literal angle brackets.
+                summary: store::strip_markup(&summary),
+                body: store::strip_markup(&body),
+                actions: unpack_actions(&actions),
+                urgency: parsed.urgency,
+                image: parsed.image,
+                expire_timeout,
+                transient: parsed.transient,
+                resident: parsed.resident,
+            })
+        }
+        dbus::DaemonEvent::CloseNotification { id } => Message::CloseNotification(id),
+        dbus::DaemonEvent::ToggleCentre => Message::ToggleCentre,
+        dbus::DaemonEvent::OpenCentre => Message::OpenCentre,
+        dbus::DaemonEvent::CloseCentre => Message::CloseCentre,
+        dbus::DaemonEvent::SetDnd { manual } => Message::SetDnd(manual),
+        dbus::DaemonEvent::DismissAll => Message::DismissAll,
+        dbus::DaemonEvent::Dismiss { id } => Message::Dismiss(id),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
+
+    use iced::advanced::Layout;
+    use iced::advanced::layout::Limits;
+    use iced::advanced::renderer::Headless;
+    use iced::advanced::widget::{self, Operation, Tree, operation};
+    use iced::futures::executor::block_on;
+    use iced::widget::operation::RelativeOffset;
+    use iced::{Rectangle, Size, Vector};
+    use midgard_config::state::rusqlite;
+
+    use midgard::theme::{INDEX_TOML, Mode, ResolveOptions, ThemeFile};
+
     use super::*;
 
     fn strings(items: &[&str]) -> Vec<String> {
@@ -1653,12 +2062,10 @@ mod tests {
     /// A `Daemon` whose centre is open with a known clamp and a surface
     /// already mapped, ready to be handed a `Notify`.
     ///
-    /// `Daemon::boot` reads the real `notifications.toml` if the user has
-    /// one, so `limits.history_cap` is pinned here rather than trusted — a
-    /// machine configured with `history-cap = 0` must not turn this into a
-    /// test about that.
+    /// `limits.history_cap` is pinned, so these tests do not depend on the
+    /// default.
     fn open_centre_daemon() -> Daemon {
-        let (mut daemon, _boot) = Daemon::boot();
+        let (mut daemon, _boot) = boot_test_daemon();
         daemon.limits.history_cap = 100;
         // Tall enough that nothing in these tests is clamped: the assertions
         // are about the height *changing*, not about the clamp.
@@ -1666,6 +2073,153 @@ mod tests {
         daemon.centre.set_open(true);
         let _ = daemon.sync_centre_surface();
         daemon
+    }
+
+    // ------------------------------------------------------------------
+    // The centre's scrollbar, laid out as `iced_layershell` lays it out
+    // ------------------------------------------------------------------
+
+    /// What the centre's scrollable measured, if the centre built one.
+    #[derive(Debug, Clone, Copy)]
+    struct Scroll {
+        /// Height of the area the list is shown in.
+        shown: f32,
+        /// Height of the list.
+        content: f32,
+        /// How far down the list is scrolled.
+        offset: f32,
+    }
+
+    /// Finds the scrollable and, with `to_end`, scrolls it to its end.
+    struct FindScroll {
+        to_end: bool,
+        found: Option<Scroll>,
+    }
+
+    impl Operation for FindScroll {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+
+        fn scrollable(
+            &mut self,
+            _id: Option<&widget::Id>,
+            bounds: Rectangle,
+            content_bounds: Rectangle,
+            translation: Vector,
+            state: &mut dyn operation::Scrollable,
+        ) {
+            if self.to_end {
+                state.snap_to(RelativeOffset::END.into());
+            }
+            self.found = Some(Scroll {
+                shown: bounds.height,
+                content: content_bounds.height,
+                offset: translation.y,
+            });
+        }
+    }
+
+    /// Lays out the mapped centre surface at an output scale and scrolls its
+    /// list to the end.
+    ///
+    /// The viewport is the one `iced_layershell` 0.19 computes (see its
+    /// `multi_window/state.rs`): whole physical pixels, rounded up, divided
+    /// by the scale as an `f32`. It is not always the surface's own size:
+    /// 870 px at 1.2 gives 869.99994.
+    fn lay_out_centre(daemon: &Daemon, scale: f64) -> Option<Scroll> {
+        let surface = daemon.centre_surface.expect("the centre is mapped");
+        let CentreMode::Hug(geometry) = surface.mode else {
+            panic!("the clamp is known, so the centre hugs");
+        };
+        let (width, height) = geometry.size();
+        let viewport =
+            |length: u32| (f64::from(length) * scale).ceil() as u32 as f32 / scale as f32;
+        let size = Size::new(viewport(width), viewport(height));
+
+        // The software renderer, so that the test needs no GPU.
+        let renderer = block_on(<iced::Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        ))
+        .expect("a software renderer");
+
+        let mut view = daemon.view(surface.id);
+        let mut tree = Tree::new(view.as_widget());
+        let node =
+            view.as_widget_mut()
+                .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));
+
+        let mut find = FindScroll {
+            to_end: true,
+            found: None,
+        };
+        view.as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut find);
+        // A second pass reads where the scroll ended up.
+        find.to_end = false;
+        view.as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut find);
+        find.found
+    }
+
+    /// The scales compositors commonly offer. All are whole 120ths, the
+    /// steps the Wayland fractional-scale protocol can express.
+    const SCALES: [f64; 9] = [1.0, 1.1, 1.2, 1.25, 160.0 / 120.0, 1.5, 1.6, 1.75, 2.0];
+
+    const APPS: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+
+    fn centre_daemon_with_apps(theme: Theme, clamp: u32, apps: usize) -> Daemon {
+        let mut daemon = open_centre_daemon();
+        daemon.theme = Arc::new(theme);
+        daemon.centre_clamp = CentreClamp::Measured(clamp);
+        for (id, app) in (1..).zip(APPS).take(apps) {
+            let _ = daemon.on_notify(notify_request(id, app));
+        }
+        daemon
+    }
+
+    #[test]
+    fn a_centre_that_fits_shows_no_scrollbar_at_any_scale() {
+        for theme in [Theme::index(Mode::Light), Theme::classic(Mode::Light)] {
+            for apps in 1..=APPS.len() {
+                let daemon = centre_daemon_with_apps(theme.clone(), 4000, apps);
+                for scale in SCALES {
+                    if let Some(scroll) = lay_out_centre(&daemon, scale) {
+                        assert!(
+                            scroll.content <= scroll.shown,
+                            "{apps} groups at scale {scale}: {scroll:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_centre_that_does_not_fit_scrolls_to_its_last_entry_at_any_scale() {
+        for theme in [Theme::index(Mode::Light), Theme::classic(Mode::Light)] {
+            let daemon = centre_daemon_with_apps(theme.clone(), 600, APPS.len());
+            let groups = modules::centre::group_history(&daemon.store);
+            let list: f32 = groups
+                .iter()
+                .map(|group| modules::centre::group_height(&theme, group))
+                .sum::<f32>()
+                + (groups.len() - 1) as f32 * theme.sizes.notification_centre_group_gap;
+
+            for scale in SCALES {
+                let scroll = lay_out_centre(&daemon, scale).expect("a scrollable");
+
+                assert_eq!(scroll.content, list, "every entry is in the list");
+                assert!(scroll.content > scroll.shown, "scale {scale}: {scroll:?}");
+                // iced scrolls by whole pixels.
+                assert!(
+                    (scroll.offset - (scroll.content - scroll.shown)).abs() <= 0.5,
+                    "scale {scale}: the end of the list is not reachable: {scroll:?}"
+                );
+            }
+        }
     }
 
     fn notify_request(id: u32, app_name: &str) -> NotifyRequest {
@@ -1683,6 +2237,45 @@ mod tests {
             transient: false,
             resident: false,
         }
+    }
+
+    /// A daemon on the default theme and settings. Both are passed in so no
+    /// test reads the user's `theme.toml` or `config.toml`, or asks the
+    /// settings portal. Its state folder cannot exist, so no test opens the
+    /// user's history.
+    fn boot_test_daemon() -> (Daemon, Task<Message>) {
+        boot_with("/nonexistent/ratatoskr-test", "/dev/null/ratatoskr-test")
+    }
+
+    fn boot_with(
+        config: impl AsRef<std::path::Path>,
+        state: impl Into<PathBuf>,
+    ) -> (Daemon, Task<Message>) {
+        Daemon::boot(
+            Arc::new(Theme::default()),
+            config::ConfigFile::open(Some(config.as_ref())),
+            history::Place::Folder(state.into()),
+        )
+    }
+
+    /// Index with reduced motion on.
+    fn reduced_motion_theme() -> Theme {
+        let file = ThemeFile::from_toml_str(INDEX_TOML).expect("the embedded Index theme loads");
+        let options = ResolveOptions {
+            mode: Mode::Light,
+            reduce_motion: true,
+        };
+        Theme::resolve(&file, options).expect("the embedded Index theme resolves")
+    }
+
+    /// The default theme with every text role a card uses made bigger.
+    fn larger_text_theme() -> Theme {
+        let mut theme = Theme::default();
+        let roles = &mut theme.typography.roles;
+        roles.body_strong.size += 6.0;
+        roles.secondary.size += 6.0;
+        roles.meta.size += 6.0;
+        theme
     }
 
     fn centre_mode(daemon: &Daemon) -> CentreMode {
@@ -1748,6 +2341,7 @@ mod tests {
         let (CentreMode::Hug(one), CentreMode::Hug(two)) = (one_row, two_rows) else {
             panic!("a measured clamp means the centre is in Hug mode: {one_row:?} {two_rows:?}");
         };
+        let (one, two) = (one.content_height, two.content_height);
         assert!(two > one, "a second row makes the centre taller");
         assert!(
             two - one < one,
@@ -1759,7 +2353,7 @@ mod tests {
     /// for a daemon nobody opened.
     #[test]
     fn a_notification_arriving_with_the_centre_closed_maps_no_centre_surface() {
-        let (mut daemon, _boot) = Daemon::boot();
+        let (mut daemon, _boot) = boot_test_daemon();
         daemon.limits.history_cap = 100;
 
         let _ = daemon.on_notify(notify_request(1, "slack"));
@@ -1772,7 +2366,7 @@ mod tests {
     /// every open goes straight to a hug-height surface.
     #[test]
     fn the_centre_measures_once_and_then_hugs() {
-        let (mut daemon, _boot) = Daemon::boot();
+        let (mut daemon, _boot) = boot_test_daemon();
 
         daemon.centre.set_open(true);
         let _ = daemon.sync_centre_surface();
@@ -1801,7 +2395,7 @@ mod tests {
     /// centre unclamped rather than clamped to nothing.
     #[test]
     fn a_compositor_that_answers_zero_leaves_the_centre_unclamped() {
-        let (mut daemon, _boot) = Daemon::boot();
+        let (mut daemon, _boot) = boot_test_daemon();
         daemon.centre.set_open(true);
         let _ = daemon.sync_centre_surface();
         let measuring = daemon.centre_surface.expect("mapped").id;
@@ -1858,27 +2452,31 @@ mod tests {
         );
     }
 
+    fn hug(theme: &Theme, height: u32) -> CentreMode {
+        CentreMode::Hug(surface::centre(theme, height, None))
+    }
+
     #[test]
     fn the_centre_is_460_wide_at_the_height_it_was_asked_for() {
-        let theme = Theme::saola();
-        let settings = centre_surface_settings(&theme, CentreMode::Hug(320));
+        let theme = Theme::default();
+        let settings = centre_surface_settings(&theme, hug(&theme, 320));
 
         assert_eq!(
             settings.size,
             Some((460, 320)),
-            "§6: the notification centre is 460px (sizes.notification_centre_width)"
+            "§5: the notification centre is 460px (sizes.notification_centre_width)"
         );
     }
 
     #[test]
     fn the_centre_is_anchored_72_from_the_top_and_26_from_the_right() {
-        let theme = Theme::saola();
-        let settings = centre_surface_settings(&theme, CentreMode::Hug(320));
+        let theme = Theme::default();
+        let settings = centre_surface_settings(&theme, hug(&theme, 320));
 
         assert_eq!(
             settings.margin,
             Some((72, 26, 0, 0)),
-            "§6: anchored 72px from the top and 26px from the right (top, right, bottom, left)"
+            "§5: anchored 72px from the top and 26px from the right (top, right, bottom, left)"
         );
         assert_eq!(settings.anchor, Anchor::Top | Anchor::Right);
         assert_eq!(settings.exclusive_zone, Some(0));
@@ -1886,8 +2484,8 @@ mod tests {
 
     #[test]
     fn the_centre_takes_the_keyboard_on_demand_and_the_pointer_always() {
-        let theme = Theme::saola();
-        let settings = centre_surface_settings(&theme, CentreMode::Hug(320));
+        let theme = Theme::default();
+        let settings = centre_surface_settings(&theme, hug(&theme, 320));
 
         assert_eq!(
             settings.keyboard_interactivity,
@@ -1902,7 +2500,7 @@ mod tests {
 
     #[test]
     fn the_measuring_surface_asks_the_compositor_to_stretch_it() {
-        let theme = Theme::saola();
+        let theme = Theme::default();
         let settings = centre_surface_settings(&theme, CentreMode::Measure);
 
         assert_eq!(
@@ -1918,13 +2516,13 @@ mod tests {
         assert_eq!(
             settings.margin,
             Some((72, 26, 26, 0)),
-            "72 above and 26 below is §6's own `100% - 98px`, expressed as margins"
+            "72 above and 26 below is §8's own `100% - 98px`, expressed as margins"
         );
     }
 
     #[test]
     fn the_measuring_surface_grabs_neither_the_keyboard_nor_the_pointer() {
-        let theme = Theme::saola();
+        let theme = Theme::default();
         let settings = centre_surface_settings(&theme, CentreMode::Measure);
 
         assert_eq!(
@@ -1940,7 +2538,7 @@ mod tests {
 
     #[test]
     fn the_measured_clamp_is_the_style_guides_own_98_pixels() {
-        let theme = Theme::saola();
+        let theme = Theme::default();
         let Some((top, _right, bottom, _left)) =
             centre_surface_settings(&theme, CentreMode::Measure).margin
         else {
@@ -1950,35 +2548,799 @@ mod tests {
         assert_eq!(
             top + bottom,
             98,
-            "§6: `max-height: calc(100% - 98px)` = sizes.popover_top (72) + \
+            "§8: `max-height: calc(100% - 98px)` = sizes.popover_top (72) + \
              sizes.shell_edge_gap (26)"
         );
     }
 
     #[test]
     fn the_toast_and_the_centre_share_one_screen_edge_inset() {
-        let theme = Theme::saola();
-        let toast = toast_surface_settings(&theme, 95).margin;
-        let centre = centre_surface_settings(&theme, CentreMode::Hug(320)).margin;
+        let theme = Theme::default();
+        // Each surface's margin differs by the band its own shadow needs, so
+        // what is shared is where the content starts.
+        let content_at = |geometry: surface::Geometry| {
+            (
+                geometry.margin_top + geometry.padding.top as i32,
+                geometry.margin_right + geometry.padding.right as i32,
+            )
+        };
+        let toast = content_at(surface::toast(&theme, 95));
+        let centre = content_at(surface::centre(&theme, 320, None));
 
         assert_eq!(
             toast, centre,
-            "§6 anchors both 72px from the top and 26px from the right — one inset, two surfaces"
+            "§5 anchors both 72px from the top and 26px from the right — one inset, two surfaces"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Following the live theme
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn every_built_in_theme_gives_sound_card_and_centre_heights() {
+        for theme in [
+            Theme::index(Mode::Light),
+            Theme::index(Mode::Dark),
+            Theme::classic(Mode::Light),
+            Theme::classic(Mode::Dark),
+        ] {
+            let mut daemon = open_centre_daemon();
+            let _ = daemon.on_theme_changed(Arc::new(theme.clone()));
+            let empty = modules::centre::centre_height(&theme, &[]);
+            let _ = daemon.on_notify(notify_request(1, "slack"));
+
+            let card = modules::toast::card_height(&theme, &daemon.store.history()[0].notification);
+            let groups = modules::centre::group_history(&daemon.store);
+            let centre = modules::centre::centre_height(&theme, &groups);
+            let floor = SIZES.popover_padding * 2.0 + SIZES.icon_tile + SIZES.life_rule;
+
+            assert!(card.is_finite() && card >= floor, "{}: {card}", theme.id);
+            assert!(empty.is_finite() && empty > 0.0, "{}: {empty}", theme.id);
+            assert!(
+                centre.is_finite() && centre > empty && centre > card,
+                "{}: {centre}",
+                theme.id
+            );
+            assert_eq!(
+                centre_mode(&daemon),
+                CentreMode::Hug(surface::centre(&theme, centre.round() as u32, Some(4000)))
+            );
+            let _ = daemon.update(Message::CloseCentre);
+            assert_eq!(
+                daemon.toast_geometry,
+                Some(surface::toast(&theme, card.round() as u32))
+            );
+        }
+    }
+
+    #[test]
+    fn reduced_motion_shows_a_toast_at_once_and_keeps_it_for_its_rest_time() {
+        let theme = reduced_motion_theme();
+        let (mut daemon, _boot) = boot_test_daemon();
+        let _ = daemon.on_theme_changed(Arc::new(theme.clone()));
+        let policy = modules::toast::rest_policy(
+            &notify_request(1, "slack").into_notification(SystemTime::now()),
+        );
+
+        assert_eq!(
+            modules::toast::card_alpha(&theme, policy, Duration::ZERO),
+            1.0
+        );
+        assert_eq!(modules::toast::slide_offset(&theme, Duration::ZERO), 0.0);
+        assert_eq!(daemon.limits.toast_envelope_ms, 0);
+
+        let shown = Instant::now();
+        let notification = notify_request(1, "slack").into_notification(SystemTime::now());
+        daemon
+            .store
+            .notify(notification, 0, false, shown, &daemon.limits);
+        let rest = Duration::from_millis(u64::from(BEHAVIOUR.toast_idle));
+        let almost = shown + rest - Duration::from_millis(1);
+        assert!(
+            daemon
+                .store
+                .expire_toasts(almost, &daemon.limits)
+                .is_empty()
+        );
+        assert_eq!(
+            daemon.store.expire_toasts(shown + rest, &daemon.limits),
+            vec![1]
         );
     }
 
     #[test]
+    fn an_equal_theme_causes_no_work() {
+        let mut daemon = open_centre_daemon();
+        let _ = daemon.on_notify(notify_request(1, "slack"));
+        let mut toasting = toast_daemon();
+        let theme = Arc::clone(&daemon.theme);
+        let toast = toasting.toast_surface.expect("mapped");
+        let centre = daemon.centre_surface.map(|surface| surface.id);
+        // Stands in for anything a rebuild would overwrite.
+        daemon.limits.toast_envelope_ms = 1;
+
+        let _ = daemon.on_theme_changed(Arc::new(Theme::clone(&theme)));
+        let _ = toasting.on_theme_changed(Arc::new(Theme::clone(&theme)));
+
+        assert!(Arc::ptr_eq(&daemon.theme, &theme));
+        assert_eq!(daemon.limits.toast_envelope_ms, 1);
+        assert_eq!(toasting.toast_surface, Some(toast));
+        assert_eq!(daemon.centre_surface.map(|surface| surface.id), centre);
+    }
+
+    /// A daemon with the centre closed and one toast on screen.
+    fn toast_daemon() -> Daemon {
+        let mut daemon = boot_daemon();
+        let _ = daemon.on_notify(notify_request(1, "slack"));
+        daemon
+    }
+
+    fn toast_height(daemon: &Daemon) -> u32 {
+        daemon
+            .toast_geometry
+            .expect("a toast is up, so its surface is mapped")
+            .content_height
+    }
+
+    /// An update of notification 1 that makes its card taller.
+    fn update_with_a_button() -> NotifyRequest {
+        NotifyRequest {
+            replaces_id: 1,
+            actions: unpack_actions(&strings(&["open", "Open"])),
+            ..notify_request(1, "slack")
+        }
+    }
+
+    /// A daemon whose one toast has a button and is under the pointer.
+    fn daemon_with_hovered_tall_toast() -> Daemon {
+        let mut daemon = boot_daemon();
+        let _ = daemon.on_notify(NotifyRequest {
+            replaces_id: 0,
+            ..update_with_a_button()
+        });
+        let _ = daemon.update(Message::Toast(modules::toast::Message::Hovered(1)));
+        daemon
+    }
+
+    /// The surface is mapped afresh under the pointer, so no `Unhovered`
+    /// follows, and the pointer may not be on the shorter card at all.
+    #[test]
+    fn a_shorter_update_releases_a_hovered_toast() {
+        let mut daemon = daemon_with_hovered_tall_toast();
+        let before = toast_height(&daemon);
+
+        let _ = daemon.on_notify(NotifyRequest {
+            replaces_id: 1,
+            ..notify_request(1, "slack")
+        });
+
+        assert!(toast_height(&daemon) < before);
+        assert_eq!(daemon.toasts.hovered(), None);
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(daemon.store.expire_toasts(later, &daemon.limits), vec![1]);
+    }
+
+    #[test]
+    fn a_new_card_releases_a_hovered_toast() {
+        let mut daemon = daemon_with_hovered_tall_toast();
+
+        let _ = daemon.on_notify(notify_request(2, "mail"));
+
+        assert_eq!(daemon.toasts.hovered(), None);
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(
+            daemon.store.expire_toasts(later, &daemon.limits),
+            vec![1, 2]
+        );
+    }
+
+    /// No new surface, so the pointer is still on the card.
+    #[test]
+    fn an_update_of_the_same_height_keeps_a_hovered_toast_paused() {
+        let mut daemon = daemon_with_hovered_tall_toast();
+        let mapped = daemon.toast_surface;
+
+        let _ = daemon.on_notify(update_with_a_button());
+
+        assert_eq!(daemon.toast_surface, mapped);
+        assert_eq!(daemon.toasts.hovered(), Some(1));
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert!(daemon.store.expire_toasts(later, &daemon.limits).is_empty());
+    }
+
+    /// How the first card on screen is drawn at `now`: its opacity and how
+    /// far it still has to slide.
+    fn drawn(daemon: &Daemon, now: Instant) -> (f32, f32) {
+        let entry = &daemon.store.toasts()[0];
+        let elapsed = entry.stopwatch.elapsed(now);
+        let policy = modules::toast::rest_policy(&entry.notification);
+        (
+            modules::toast::card_alpha(&daemon.theme, policy, elapsed),
+            modules::toast::slide_offset(&daemon.theme, elapsed),
+        )
+    }
+
+    #[test]
+    fn a_popup_hovered_during_its_entrance_finishes_it_and_stays() {
+        let mut daemon = toast_daemon();
+        let _ = daemon.update(Message::Toast(modules::toast::Message::Hovered(1)));
+
+        let later = Instant::now() + Duration::from_secs(3600);
+
+        assert_eq!(drawn(&daemon, later), (1.0, 0.0));
+        assert!(daemon.store.expire_toasts(later, &daemon.limits).is_empty());
+    }
+
+    #[test]
+    fn an_update_of_a_hovered_popup_is_shown_at_once() {
+        let mut daemon = daemon_with_hovered_tall_toast();
+
+        let _ = daemon.on_notify(update_with_a_button());
+
+        assert_eq!(drawn(&daemon, Instant::now()), (1.0, 0.0));
+    }
+
+    /// The same app's next notification takes over the card, and the pointer
+    /// is still on it.
+    #[test]
+    fn a_hovered_card_taken_over_by_its_app_stays_visible_and_paused() {
+        let mut daemon = daemon_with_hovered_tall_toast();
+
+        let _ = daemon.on_notify(NotifyRequest {
+            id: 2,
+            replaces_id: 0,
+            ..update_with_a_button()
+        });
+
+        let now = Instant::now();
+        assert_eq!(drawn(&daemon, now), (1.0, 0.0));
+        assert_eq!(daemon.toasts.hovered(), Some(2));
+        let later = now + Duration::from_secs(3600);
+        assert!(daemon.store.expire_toasts(later, &daemon.limits).is_empty());
+    }
+
+    /// A daemon whose one toast stays open after its action, was clicked on
+    /// that action and is still under the pointer.
+    fn daemon_with_clicked_resident_toast() -> Daemon {
+        let mut daemon = boot_daemon();
+        let _ = daemon.on_notify(NotifyRequest {
+            replaces_id: 0,
+            resident: true,
+            ..update_with_a_button()
+        });
+        let _ = daemon.update(Message::Toast(modules::toast::Message::Hovered(1)));
+        let _ = daemon.update(Message::Toast(modules::toast::Message::ActionClicked(
+            1,
+            "open".to_string(),
+        )));
+        daemon
+    }
+
+    #[test]
+    fn a_clicked_resident_toast_stays_paused_until_the_pointer_leaves() {
+        let mut daemon = daemon_with_clicked_resident_toast();
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert!(daemon.store.expire_toasts(later, &daemon.limits).is_empty());
+
+        let _ = daemon.update(Message::Toast(modules::toast::Message::Unhovered(1)));
+
+        assert_eq!(daemon.store.expire_toasts(later, &daemon.limits), vec![1]);
+    }
+
+    #[test]
+    fn a_clicked_resident_toast_counts_down_after_a_shorter_update() {
+        let mut daemon = daemon_with_clicked_resident_toast();
+        let before = toast_height(&daemon);
+
+        let _ = daemon.on_notify(NotifyRequest {
+            replaces_id: 1,
+            resident: true,
+            ..notify_request(1, "slack")
+        });
+
+        assert!(toast_height(&daemon) < before);
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(daemon.store.expire_toasts(later, &daemon.limits), vec![1]);
+    }
+
+    #[test]
+    fn a_clicked_resident_toast_counts_down_after_another_card_arrives() {
+        let mut daemon = daemon_with_clicked_resident_toast();
+
+        let _ = daemon.on_notify(notify_request(2, "mail"));
+
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(
+            daemon.store.expire_toasts(later, &daemon.limits),
+            vec![1, 2]
+        );
+    }
+
+    #[test]
+    fn an_update_during_do_not_disturb_resizes_the_popup_on_screen() {
+        let mut daemon = toast_daemon();
+        let before = toast_height(&daemon);
+        daemon.dnd_manual = true;
+
+        let _ = daemon.on_notify(update_with_a_button());
+
+        assert!(toast_height(&daemon) > before);
+    }
+
+    #[test]
+    fn an_update_during_a_recording_is_shown_only_after_it() {
+        let mut daemon = toast_daemon();
+        let before = toast_height(&daemon);
+        daemon.recording_dnd = true;
+        let _ = daemon.sync_toast_surface();
+
+        let _ = daemon.on_notify(update_with_a_button());
+        assert_eq!(daemon.toast_surface, None);
+
+        daemon.recording_dnd = false;
+        let _ = daemon.sync_toast_surface();
+        assert!(toast_height(&daemon) > before);
+    }
+
+    /// The default theme with a longer shadow and nothing else changed.
+    fn longer_shadow_theme() -> Theme {
+        let mut theme = Theme::default();
+        let elevation = &mut theme.shell.elevation;
+        for level in [&mut elevation.popover, &mut elevation.overlay] {
+            level.shadow = Theme::classic(Mode::Light).shell.elevation.overlay.shadow;
+        }
+        theme
+    }
+
+    #[test]
+    fn a_new_shadow_respawns_both_surfaces_with_room_for_it() {
+        let mut daemon = open_centre_daemon();
+        let _ = daemon.on_notify(notify_request(1, "slack"));
+        let mut toasting = toast_daemon();
+        let toast = toasting.toast_surface.expect("mapped");
+        let centre = daemon.centre_surface.expect("mapped").id;
+        let heights = toast_height(&toasting);
+
+        let _ = daemon.on_theme_changed(Arc::new(longer_shadow_theme()));
+        let _ = toasting.on_theme_changed(Arc::new(longer_shadow_theme()));
+
+        assert_ne!(toasting.toast_surface.expect("mapped"), toast);
+        assert_ne!(daemon.centre_surface.expect("mapped").id, centre);
+        assert_eq!(toast_height(&toasting), heights, "the cards did not change");
+    }
+
+    #[test]
+    fn larger_text_changes_the_declared_toast_and_centre_heights() {
+        let mut daemon = open_centre_daemon();
+        let _ = daemon.on_notify(notify_request(1, "slack"));
+        let mut toasting = toast_daemon();
+        let toast_before = toast_height(&toasting);
+        let CentreMode::Hug(centre_before) = centre_mode(&daemon) else {
+            panic!("a measured clamp means the centre hugs");
+        };
+
+        let _ = daemon.on_theme_changed(Arc::new(larger_text_theme()));
+        let _ = toasting.on_theme_changed(Arc::new(larger_text_theme()));
+
+        assert!(toast_height(&toasting) > toast_before);
+        let CentreMode::Hug(centre_after) = centre_mode(&daemon) else {
+            panic!("the centre stays in hug mode");
+        };
+        assert!(centre_after.content_height > centre_before.content_height);
+        assert_eq!(daemon.limits.history_cap, daemon.config.history_cap);
+    }
+
+    #[test]
+    fn new_settings_apply_but_dnd_default_waits_for_the_next_start() {
+        let mut daemon = boot_daemon();
+        daemon.dnd_manual = false;
+        let settings = config::Settings {
+            config: config::NotificationsConfig {
+                dnd_default: true,
+                history_cap: 7,
+                critical_bypasses_dnd: false,
+            },
+            warnings: Vec::new(),
+        };
+
+        let _ = daemon.update(Message::Config(midgard_config::Event::Changed(settings)));
+
+        assert_eq!(daemon.limits.history_cap, 7);
+        assert!(!daemon.config.critical_bypasses_dnd);
+        assert!(!daemon.dnd_manual, "dnd-default is a start-up value only");
+    }
+
+    fn settings_with_cap(history_cap: usize, warnings: &[&str]) -> Message {
+        Message::Config(midgard_config::Event::Changed(config::Settings {
+            config: config::NotificationsConfig {
+                history_cap,
+                ..config::NotificationsConfig::default()
+            },
+            warnings: strings(warnings),
+        }))
+    }
+
+    #[test]
+    fn a_lowered_history_cap_trims_history_and_the_open_centre_at_once() {
+        let mut daemon = open_centre_daemon();
+        for id in 1..=3 {
+            let _ = daemon.on_notify(notify_request(id, "slack"));
+        }
+        let three_rows = centre_mode(&daemon);
+
+        let _ = daemon.update(settings_with_cap(1, &[]));
+
+        assert_eq!(daemon.store.history().len(), 1);
+        assert_eq!(daemon.store.history()[0].notification.id, 3);
+        assert_eq!(daemon.control_state_snapshot().notification_count, 1);
+        assert_ne!(centre_mode(&daemon), three_rows);
+    }
+
+    #[test]
+    fn a_history_cap_of_zero_empties_history_at_once() {
+        let mut daemon = open_centre_daemon();
+        let empty = centre_mode(&daemon);
+        let _ = daemon.on_notify(notify_request(1, "slack"));
+
+        let _ = daemon.update(settings_with_cap(0, &[]));
+
+        assert!(daemon.store.history().is_empty());
+        assert_eq!(daemon.control_state_snapshot().notification_count, 0);
+        assert_eq!(centre_mode(&daemon), empty);
+    }
+
+    // ------------------------------------------------------------------
+    // History on disk
+    // ------------------------------------------------------------------
+
+    /// A temporary folder with the state and the settings of one user, who
+    /// starts the daemon several times.
+    struct Home(PathBuf);
+
+    impl Home {
+        fn new(name: &str) -> Self {
+            let name = format!("ratatoskr-{name}-{}", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("a temporary folder");
+            Self(path)
+        }
+
+        fn boot(&self) -> Daemon {
+            boot_with(&self.0, self.0.join("state")).0
+        }
+
+        /// A daemon that owns its bus name and has loaded history.
+        fn start(&self) -> Daemon {
+            let mut daemon = self.boot();
+            let rows = daemon.open_history().expect("the first open");
+            let rows = block_on(rows).expect("a usable database");
+            let _ = daemon.update(Message::HistoryLoaded(rows));
+            daemon
+        }
+    }
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn stop(mut daemon: Daemon) {
+        daemon.history.take().expect("an open history").finish();
+    }
+
+    fn notify(daemon: &mut Daemon, id: u32, app_name: &str) {
+        let _ = daemon.update(Message::Notify(notify_request(id, app_name)));
+    }
+
+    fn apps(daemon: &Daemon) -> Vec<&str> {
+        let history = daemon.store.history().iter();
+        history
+            .map(|entry| entry.notification.app_name.as_str())
+            .collect()
+    }
+
+    fn count(daemon: &Daemon) -> u32 {
+        daemon.control_state_snapshot().notification_count
+    }
+
+    #[test]
+    fn history_is_still_there_after_a_restart() {
+        let home = Home::new("restart");
+        let mut daemon = home.start();
+        notify(&mut daemon, 1, "mail");
+        notify(&mut daemon, 2, "chat");
+        let mut transient = notify_request(3, "volume");
+        transient.transient = true;
+        let _ = daemon.update(Message::Notify(transient));
+        assert_eq!(count(&daemon), 3);
+        stop(daemon);
+
+        let mut daemon = home.boot();
+        daemon.centre_clamp = CentreClamp::Measured(4000);
+        let _ = daemon.update(Message::OpenCentre);
+        let empty = centre_mode(&daemon);
+        let rows = daemon.open_history().expect("the first open");
+        notify(&mut daemon, 1, "new");
+        let one_row = centre_mode(&daemon);
+        assert_ne!(one_row, empty);
+        let _ = daemon.update(Message::HistoryLoaded(block_on(rows).expect("rows")));
+
+        assert_eq!(apps(&daemon), ["mail", "chat", "new"]);
+        assert_eq!(count(&daemon), 3);
+        assert_eq!(daemon.store.toasts().len(), 1);
+        assert_ne!(centre_mode(&daemon), one_row);
+
+        // The bus id 1 is the new one's only.
+        let _ = daemon.update(Message::Dismiss(1));
+        assert_eq!(apps(&daemon), ["mail", "chat"]);
+        stop(daemon);
+        assert_eq!(apps(&home.start()), ["mail", "chat"]);
+    }
+
+    #[test]
+    fn a_second_instance_never_touches_the_database() {
+        let home = Home::new("second-instance");
+        let mut daemon = home.boot();
+        notify(&mut daemon, 1, "early");
+        let _ = daemon.update(Message::Shutdown(ShutdownReason::AlreadySecondInstance));
+        assert!(!home.0.join("state").exists());
+
+        // The one that does own the name saves what came in before that.
+        let _ = daemon.open_history();
+        let _ = daemon.update(Message::SetDnd(false));
+        stop(daemon);
+        assert_eq!(apps(&home.start()), ["early"]);
+    }
+
+    #[test]
+    fn every_way_to_clear_history_reaches_the_disk() {
+        let clears = [
+            Message::DismissAll,
+            Message::Centre(modules::centre::Message::ClearAll),
+            settings_with_cap(0, &[]),
+        ];
+        for clear in clears {
+            let home = Home::new("clear");
+            let mut daemon = home.start();
+            notify(&mut daemon, 1, "mail");
+            stop(daemon);
+
+            // Only a restored entry is there now.
+            let mut daemon = home.start();
+            daemon.centre_clamp = CentreClamp::Measured(4000);
+            let _ = daemon.update(Message::OpenCentre);
+            let one_row = centre_mode(&daemon);
+            let log = warnings_logged_by(|| {
+                let _ = daemon.update(clear.clone());
+            });
+            assert_eq!(log, "", "no close signal is tried: {clear:?}");
+            assert_eq!(count(&daemon), 0, "{clear:?}");
+            assert_ne!(centre_mode(&daemon), one_row, "{clear:?}");
+            stop(daemon);
+            assert_eq!(count(&home.start()), 0, "{clear:?}");
+        }
+    }
+
+    #[test]
+    fn a_restored_row_can_be_dismissed_in_the_centre() {
+        let home = Home::new("dismiss-row");
+        let mut daemon = home.start();
+        notify(&mut daemon, 1, "mail");
+        notify(&mut daemon, 2, "chat");
+        stop(daemon);
+
+        let mut daemon = home.start();
+        let key = daemon.store.history()[0].key;
+        let log = warnings_logged_by(|| {
+            let dismiss = modules::centre::Message::Dismiss(key);
+            let _ = daemon.update(Message::Centre(dismiss));
+        });
+        assert_eq!(log, "", "no close signal is tried");
+        assert_eq!(apps(&daemon), ["chat"]);
+        stop(daemon);
+        assert_eq!(apps(&home.start()), ["chat"]);
+    }
+
+    #[test]
+    fn a_cap_of_zero_at_start_up_deletes_what_is_stored() {
+        let home = Home::new("cap-zero");
+        let mut daemon = home.start();
+        notify(&mut daemon, 1, "mail");
+        stop(daemon);
+
+        let config = home.0.join("config.toml");
+        std::fs::write(&config, "[notifications]\nhistory-cap = 0\n").expect("a file");
+        let mut daemon = home.start();
+        assert_eq!(count(&daemon), 0);
+        notify(&mut daemon, 1, "chat");
+        stop(daemon);
+
+        std::fs::remove_file(&config).expect("the file is there");
+        assert_eq!(count(&home.start()), 0);
+    }
+
+    #[test]
+    fn a_stop_saves_changes_still_waiting() {
+        let home = Home::new("stop");
+        let mut daemon = home.start();
+        let file = home.0.join("state/ratatoskr/state.db");
+        let other = rusqlite::Connection::open(&file).expect("a second connection");
+        other.execute_batch("BEGIN IMMEDIATE").expect("the lock");
+
+        for id in 1..=20 {
+            notify(&mut daemon, id, "mail");
+        }
+        let lock = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            other.execute_batch("COMMIT").expect("the lock is let go");
+        });
+        let _ = daemon.update(Message::Stop);
+
+        // Read at once, with the daemon still there.
+        let count = rusqlite::Connection::open(&file)
+            .expect("a connection")
+            .query_row("SELECT count(*) FROM notification", [], |row| row.get(0));
+        assert_eq!(count, Ok(20));
+        lock.join().expect("the lock is let go");
+    }
+
+    #[tokio::test]
+    async fn a_stop_hands_over_every_accepted_call_first() {
+        let (mut events, inbox) = mpsc::channel(8);
+        let (sender, messages) = mpsc::channel(8);
+        for id in 1..=3 {
+            events
+                .try_send(dbus::DaemonEvent::Dismiss { id })
+                .expect("room for it");
+        }
+        // One more that arrives while the names are being given up.
+        let leave = async move {
+            events
+                .try_send(dbus::DaemonEvent::Dismiss { id: 4 })
+                .expect("room for it");
+        };
+
+        let relayed = relay(inbox, sender, 32.0, async {}, leave);
+        let (_, messages) = tokio::join!(relayed, messages.collect::<Vec<_>>());
+
+        let seen: Vec<_> = messages
+            .iter()
+            .map(|message| match message {
+                Message::Dismiss(id) => *id,
+                Message::Stop => 0,
+                _ => u32::MAX,
+            })
+            .collect();
+        assert_eq!(seen, [1, 2, 3, 4, 0]);
+    }
+
+    #[test]
+    fn without_a_database_history_stays_in_memory() {
+        let mut daemon = boot_daemon();
+        let rows = daemon.open_history().expect("the first open");
+        assert!(block_on(rows).is_err());
+        let _ = daemon.update(Message::HistoryLoaded(Vec::new()));
+
+        notify(&mut daemon, 1, "mail");
+        assert_eq!(count(&daemon), 1);
+        assert!(daemon.store.take_changes().is_empty(), "nothing piles up");
+    }
+
+    /// Everything logged at WARN or above while `run` runs on this thread.
+    pub(crate) fn warnings_logged_by(run: impl FnOnce()) -> String {
+        logged_by(tracing::Level::WARN, run)
+    }
+
+    /// Everything logged at `level` or above while `run` runs on this thread.
+    pub(crate) fn logged_by(level: tracing::Level, run: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if let Ok(mut log) = self.0.lock() {
+                    log.extend_from_slice(bytes);
+                }
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // While only one subscriber is alive, `tracing` asks the thread that
+        // first reaches a log call whether anyone wants it, and caches the
+        // answer. A test thread with no capture says no, and a capture on
+        // another thread then misses the line. A second subscriber that lives
+        // as long as the tests makes it ask every subscriber instead.
+        static SECOND: OnceLock<tracing::Dispatch> = OnceLock::new();
+        SECOND.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(level)
+            .with_ansi(false)
+            // The digits of a time could match what a test says is not logged.
+            .without_time()
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, run);
+        let bytes = log.0.lock().map(|log| log.clone()).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[test]
+    fn showing_a_notification_logs_neither_title_nor_body() {
+        let mut daemon = boot_daemon();
+        let request = NotifyRequest {
+            summary: "QUOKKA-TITLE".to_string(),
+            body: "QUOKKA-BODY".to_string(),
+            ..notify_request(1, "mail")
+        };
+
+        let log = logged_by(tracing::Level::TRACE, || {
+            let _ = daemon.update(Message::Notify(request));
+            let _ = daemon.update(Message::Dismiss(1));
+        });
+
+        assert!(log.contains("notification stored"), "the premise: {log}");
+        assert!(!log.contains("QUOKKA"), "{log}");
+    }
+
+    #[test]
+    fn a_warning_is_not_logged_again_after_an_unrelated_change() {
+        let mut daemon = boot_daemon();
+        let typo = "dnd-default 5 is not a boolean";
+
+        let log = warnings_logged_by(|| {
+            let _ = daemon.update(settings_with_cap(100, &[typo]));
+            let _ = daemon.update(settings_with_cap(50, &[typo]));
+        });
+
+        assert_eq!(log.matches(typo).count(), 1, "{log}");
+        assert_eq!(daemon.limits.history_cap, 50);
+    }
+
+    #[test]
+    fn a_broken_config_edit_keeps_the_current_settings() {
+        let dir = std::env::temp_dir().join(format!("ratatoskr-broken-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temporary folder");
+        std::fs::write(dir.join("config.toml"), "this is [[[ not toml\n").expect("a file");
+        let broken = config::ConfigFile::open(Some(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+        let error = broken.load_error().expect("the file is broken").clone();
+
+        let mut daemon = boot_daemon();
+        let _ = daemon.update(settings_with_cap(7, &[]));
+        let _ = daemon.on_notify(notify_request(1, "slack"));
+
+        let log = warnings_logged_by(|| {
+            let _ = daemon.update(Message::Config(midgard_config::Event::Error(error)));
+        });
+
+        assert!(log.contains("keeping the current settings"), "{log}");
+        assert_eq!(daemon.config.history_cap, 7);
+        assert_eq!(daemon.limits.history_cap, 7);
+        assert_eq!(daemon.store.history().len(), 1);
+    }
+
+    #[test]
     fn limits_carry_the_style_guides_own_numbers() {
-        let theme = Theme::saola();
+        let theme = Theme::default();
         let config = config::NotificationsConfig::default();
         let limits = limits_from(&theme, &config);
 
-        assert_eq!(limits.icon_tile, theme.sizes.icon_tile);
+        assert_eq!(limits.icon_tile, SIZES.icon_tile);
         assert_eq!(limits.toast_max_stack, 3, "§6: popups stack at most three");
         assert_eq!(
             limits.toast_idle_ms + limits.toast_envelope_ms,
-            theme.motion.toast_total,
-            "§5: a default toast's whole life is the theme's toast_total"
+            theme.motion.toast_total(),
+            "§6: a default toast's whole life is the theme's toast_total"
         );
         assert_eq!(limits.history_cap, config.history_cap);
     }
@@ -1992,7 +3354,7 @@ mod tests {
     // ------------------------------------------------------------------
 
     fn boot_daemon() -> Daemon {
-        let (mut daemon, _boot) = Daemon::boot();
+        let (mut daemon, _boot) = boot_test_daemon();
         daemon.limits.history_cap = 100;
         daemon
     }
@@ -2000,9 +3362,8 @@ mod tests {
     #[test]
     fn a_fresh_daemon_snapshots_all_defaults() {
         let daemon = boot_daemon();
-        // A machine with `dnd-default = true` in its own notifications.toml
-        // would fail this assertion for the wrong reason, so pin the field
-        // this test actually cares about rather than trusting the default.
+        // A system `config.toml` with `dnd-default = true` would fail this
+        // assertion for the wrong reason, so pin the field.
         let mut daemon = daemon;
         daemon.dnd_manual = false;
 
@@ -2063,6 +3424,523 @@ mod tests {
         // distinguishes "history length" from "toast stack length".
         assert_eq!(daemon.store.toasts().len(), 1);
         assert_eq!(daemon.control_state_snapshot().notification_count, 2);
+    }
+
+    // ------------------------------------------------------------------
+    // Toasts while the centre is open
+    // ------------------------------------------------------------------
+
+    fn urgent_request(id: u32, app_name: &str) -> NotifyRequest {
+        NotifyRequest {
+            urgency: store::Urgency::Critical,
+            ..notify_request(id, app_name)
+        }
+    }
+
+    /// A daemon with a measured clamp, the centre closed and one urgent
+    /// toast on screen.
+    fn daemon_with_urgent_toast() -> Daemon {
+        let mut daemon = boot_daemon();
+        daemon.centre_clamp = CentreClamp::Measured(4000);
+        let _ = daemon.update(Message::Notify(urgent_request(1, "power")));
+        assert!(daemon.toast_surface.is_some());
+        daemon
+    }
+
+    fn assert_no_toast_surface(daemon: &Daemon) {
+        assert_eq!(daemon.toast_surface, None);
+        assert_eq!(daemon.toast_geometry, None);
+        assert!(
+            !daemon
+                .windows
+                .values()
+                .any(|role| *role == SurfaceRole::Toasts)
+        );
+    }
+
+    fn toast_ids(daemon: &Daemon) -> Vec<u32> {
+        daemon
+            .store
+            .toasts()
+            .iter()
+            .map(|toast| toast.notification.id)
+            .collect()
+    }
+
+    /// The toast surface is back, and a second sync keeps the same one.
+    fn assert_toast_surface_restored(daemon: &mut Daemon) {
+        let restored = daemon.toast_surface.expect("the toast is back");
+        let _ = daemon.sync_toast_surface();
+        assert_eq!(daemon.toast_surface, Some(restored));
+        let mapped = daemon
+            .windows
+            .values()
+            .filter(|role| **role == SurfaceRole::Toasts)
+            .count();
+        assert_eq!(mapped, 1);
+    }
+
+    #[test]
+    fn opening_the_centre_unmaps_the_toast_and_dismisses_nothing() {
+        for open in [Message::ToggleCentre, Message::OpenCentre] {
+            let mut daemon = daemon_with_urgent_toast();
+
+            let _ = daemon.update(open);
+
+            assert_no_toast_surface(&daemon);
+            assert_eq!(toast_ids(&daemon), vec![1]);
+            assert_eq!(daemon.store.history().len(), 1);
+        }
+    }
+
+    #[test]
+    fn every_way_to_close_the_centre_brings_the_toast_back_once() {
+        type Close = fn(&Daemon) -> Message;
+        let closes: [Close; 4] = [
+            |_| Message::ToggleCentre,
+            |_| Message::CloseCentre,
+            |_| Message::Centre(modules::centre::Message::EscapePressed),
+            |daemon| {
+                let id = daemon.centre_surface.expect("mapped").id;
+                Message::Centre(modules::centre::Message::FocusLost(id))
+            },
+        ];
+        for close in closes {
+            let mut daemon = daemon_with_urgent_toast();
+            let _ = daemon.update(Message::OpenCentre);
+
+            let message = close(&daemon);
+            let _ = daemon.update(message);
+
+            assert!(!daemon.centre.is_open());
+            assert_toast_surface_restored(&mut daemon);
+        }
+    }
+
+    #[test]
+    fn the_toast_stays_away_while_the_centre_is_measured() {
+        let mut daemon = daemon_with_urgent_toast();
+        daemon.centre_clamp = CentreClamp::Unknown;
+
+        let _ = daemon.update(Message::OpenCentre);
+        assert_eq!(centre_mode(&daemon), CentreMode::Measure);
+        assert_no_toast_surface(&daemon);
+
+        let measuring = daemon.centre_surface.expect("mapped").id;
+        let _ = daemon.update(Message::SurfaceSized(measuring, 900));
+        assert!(matches!(centre_mode(&daemon), CentreMode::Hug(_)));
+        assert_no_toast_surface(&daemon);
+    }
+
+    #[test]
+    fn a_toast_arriving_under_an_open_centre_waits_for_it_to_close() {
+        let mut daemon = boot_daemon();
+        daemon.centre_clamp = CentreClamp::Measured(4000);
+        let _ = daemon.update(Message::OpenCentre);
+
+        let _ = daemon.update(Message::Notify(urgent_request(1, "power")));
+        assert_no_toast_surface(&daemon);
+        assert_eq!(daemon.store.history().len(), 1);
+
+        let _ = daemon.update(Message::CloseCentre);
+        assert_toast_surface_restored(&mut daemon);
+    }
+
+    #[test]
+    fn a_countdown_keeps_running_under_an_open_centre() {
+        let mut daemon = daemon_with_urgent_toast();
+        let _ = daemon.update(Message::Notify(notify_request(2, "slack")));
+        let _ = daemon.update(Message::OpenCentre);
+
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(daemon.store.expire_toasts(later, &daemon.limits), vec![2]);
+
+        let _ = daemon.update(Message::CloseCentre);
+        assert_eq!(toast_ids(&daemon), vec![1], "only the urgent one is left");
+        assert_toast_surface_restored(&mut daemon);
+    }
+
+    /// The surface goes away under the pointer, so no `Unhovered` follows.
+    #[test]
+    fn opening_the_centre_releases_a_hovered_toast() {
+        let mut daemon = boot_daemon();
+        daemon.centre_clamp = CentreClamp::Measured(4000);
+        let _ = daemon.update(Message::Notify(notify_request(1, "slack")));
+        let _ = daemon.update(Message::Toast(modules::toast::Message::Hovered(1)));
+
+        let _ = daemon.update(Message::OpenCentre);
+        // A hover still in the queue when the surface was removed.
+        let _ = daemon.update(Message::Toast(modules::toast::Message::Hovered(1)));
+
+        assert_eq!(daemon.toasts.hovered(), None);
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(daemon.store.expire_toasts(later, &daemon.limits), vec![1]);
+    }
+
+    #[test]
+    fn do_not_disturb_and_recording_leave_the_hidden_stack_as_it_was() {
+        let mut daemon = daemon_with_urgent_toast();
+        let _ = daemon.update(Message::OpenCentre);
+
+        let _ = daemon.update(Message::Centre(modules::centre::Message::SetDnd(true)));
+        let _ = daemon.update(Message::Notify(notify_request(2, "slack")));
+        let _ = daemon.update(Message::CaptureBridge(
+            modules::capture_bridge::Message::RecordingStarted {
+                kind: "screen".to_string(),
+            },
+        ));
+        let _ = daemon.update(Message::Notify(urgent_request(3, "mail")));
+        assert_no_toast_surface(&daemon);
+
+        let _ = daemon.update(Message::CloseCentre);
+        assert_eq!(toast_ids(&daemon), vec![1]);
+        assert_no_toast_surface(&daemon);
+
+        capture(&mut daemon, Capture::CaptureVanished);
+        assert_eq!(toast_ids(&daemon), vec![1]);
+        assert_toast_surface_restored(&mut daemon);
+    }
+
+    #[test]
+    fn a_toast_removed_under_an_open_centre_does_not_come_back() {
+        let removals = [
+            Message::Dismiss(1),
+            Message::DismissAll,
+            Message::CloseNotification(1),
+            Message::Centre(modules::centre::Message::ClearAll),
+        ];
+        for removal in removals {
+            let mut daemon = daemon_with_urgent_toast();
+            let _ = daemon.update(Message::OpenCentre);
+
+            let _ = daemon.update(removal);
+            let _ = daemon.update(Message::CloseCentre);
+
+            assert_no_toast_surface(&daemon);
+        }
+    }
+
+    #[test]
+    fn a_theme_change_under_an_open_centre_keeps_the_toast_away() {
+        let mut daemon = daemon_with_urgent_toast();
+        let _ = daemon.update(Message::OpenCentre);
+
+        let _ = daemon.on_theme_changed(Arc::new(larger_text_theme()));
+        assert_no_toast_surface(&daemon);
+
+        let _ = daemon.update(Message::CloseCentre);
+        assert_toast_surface_restored(&mut daemon);
+    }
+
+    // ------------------------------------------------------------------
+    // Toasts while the screen is recorded
+    // ------------------------------------------------------------------
+
+    use modules::capture_bridge::Message as Capture;
+
+    fn capture(daemon: &mut Daemon, event: Capture) {
+        let _ = daemon.update(Message::CaptureBridge(event));
+    }
+
+    fn start_recording(daemon: &mut Daemon) {
+        let kind = "fullscreen".to_string();
+        capture(daemon, Capture::RecordingStarted { kind });
+    }
+
+    /// Every event that ends a recording.
+    fn recording_ends() -> [Capture; 3] {
+        let path = "/tmp/clip.mp4".to_string();
+        let message = "the disk is full".to_string();
+        [
+            Capture::RecordingFinished { path },
+            Capture::Error { message },
+            Capture::CaptureVanished,
+        ]
+    }
+
+    #[test]
+    fn a_recording_start_unmaps_the_toast_and_dismisses_nothing() {
+        let mut daemon = daemon_with_urgent_toast();
+
+        start_recording(&mut daemon);
+        // The stack's animation tick must not bring it back.
+        let _ = daemon.update(Message::Toast(modules::toast::Message::Tick));
+
+        assert_no_toast_surface(&daemon);
+        assert_eq!(toast_ids(&daemon), vec![1]);
+        assert_eq!(daemon.store.history().len(), 1);
+    }
+
+    #[test]
+    fn every_end_of_a_recording_brings_the_urgent_toast_back_once() {
+        for end in recording_ends() {
+            // The capture app's own toast joins the stack; a vanished app
+            // sends none.
+            let cards = if matches!(end, Capture::CaptureVanished) {
+                1
+            } else {
+                2
+            };
+            let mut daemon = daemon_with_urgent_toast();
+            start_recording(&mut daemon);
+
+            capture(&mut daemon, end);
+
+            assert_eq!(toast_ids(&daemon).len(), cards);
+            assert_eq!(toast_ids(&daemon)[0], 1);
+            assert_eq!(
+                toast_height(&daemon),
+                modules::toast::stack_height(&daemon.theme, daemon.store.toasts())
+            );
+            assert_toast_surface_restored(&mut daemon);
+        }
+    }
+
+    #[test]
+    fn a_countdown_keeps_running_while_the_screen_is_recorded() {
+        let mut daemon = daemon_with_urgent_toast();
+        let _ = daemon.update(Message::Notify(notify_request(2, "slack")));
+        start_recording(&mut daemon);
+
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(daemon.store.expire_toasts(later, &daemon.limits), vec![2]);
+
+        capture(&mut daemon, Capture::CaptureVanished);
+        assert_eq!(toast_ids(&daemon), vec![1], "only the urgent one is left");
+        assert_toast_surface_restored(&mut daemon);
+    }
+
+    /// The surface goes away under the pointer, so no `Unhovered` follows.
+    #[test]
+    fn a_recording_start_releases_a_hovered_toast() {
+        let mut daemon = boot_daemon();
+        let _ = daemon.update(Message::Notify(notify_request(1, "slack")));
+        let _ = daemon.update(Message::Toast(modules::toast::Message::Hovered(1)));
+
+        start_recording(&mut daemon);
+
+        assert_eq!(daemon.toasts.hovered(), None);
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(daemon.store.expire_toasts(later, &daemon.limits), vec![1]);
+    }
+
+    #[test]
+    fn nothing_maps_a_toast_while_the_screen_is_recorded() {
+        let mut daemon = daemon_with_urgent_toast();
+        start_recording(&mut daemon);
+
+        let _ = daemon.on_theme_changed(Arc::new(larger_text_theme()));
+        assert_no_toast_surface(&daemon);
+        let _ = daemon.update(Message::OutputRemoved);
+        assert_no_toast_surface(&daemon);
+        let _ = daemon.update(Message::Notify(urgent_request(2, "mail")));
+        assert_no_toast_surface(&daemon);
+    }
+
+    #[test]
+    fn closing_the_centre_during_a_recording_keeps_the_toast_away() {
+        let mut daemon = daemon_with_urgent_toast();
+        let _ = daemon.update(Message::OpenCentre);
+        start_recording(&mut daemon);
+
+        let _ = daemon.update(Message::CloseCentre);
+        assert_no_toast_surface(&daemon);
+
+        capture(&mut daemon, Capture::CaptureVanished);
+        assert_toast_surface_restored(&mut daemon);
+    }
+
+    #[test]
+    fn a_recording_that_ends_under_an_open_centre_keeps_the_toast_away() {
+        for end in recording_ends() {
+            let mut daemon = daemon_with_urgent_toast();
+            start_recording(&mut daemon);
+            let _ = daemon.update(Message::OpenCentre);
+
+            capture(&mut daemon, end);
+            assert_no_toast_surface(&daemon);
+
+            let _ = daemon.update(Message::CloseCentre);
+            assert_toast_surface_restored(&mut daemon);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Surfaces the compositor closes
+    // ------------------------------------------------------------------
+
+    fn centre_id(daemon: &Daemon) -> window::Id {
+        daemon.centre_surface.expect("the centre is mapped").id
+    }
+
+    fn assert_centre_closed(daemon: &Daemon) {
+        assert!(!daemon.centre.is_open());
+        assert!(!daemon.control_state_snapshot().centre_open);
+        assert!(daemon.centre_surface.is_none());
+        assert!(
+            !daemon
+                .windows
+                .values()
+                .any(|role| *role == SurfaceRole::Centre)
+        );
+    }
+
+    #[test]
+    fn a_centre_closed_by_the_compositor_counts_as_closed() {
+        for clamp in [CentreClamp::Unknown, CentreClamp::Measured(4000)] {
+            let mut daemon = daemon_with_urgent_toast();
+            daemon.centre_clamp = clamp;
+            let _ = daemon.update(Message::OpenCentre);
+
+            let _ = daemon.update(Message::SurfaceClosed(centre_id(&daemon)));
+
+            assert_centre_closed(&daemon);
+            assert_toast_surface_restored(&mut daemon);
+        }
+    }
+
+    #[test]
+    fn a_later_toast_is_shown_after_the_compositor_closed_the_centre() {
+        let mut daemon = boot_daemon();
+        daemon.centre_clamp = CentreClamp::Measured(4000);
+        let _ = daemon.update(Message::OpenCentre);
+        let _ = daemon.update(Message::SurfaceClosed(centre_id(&daemon)));
+
+        let _ = daemon.update(Message::Notify(urgent_request(1, "power")));
+
+        assert_toast_surface_restored(&mut daemon);
+    }
+
+    #[test]
+    fn a_closed_toast_surface_waits_for_a_later_toast() {
+        let mut daemon = daemon_with_urgent_toast();
+        let _ = daemon.update(Message::Toast(modules::toast::Message::Hovered(1)));
+        let closed = daemon.toast_surface.expect("mapped");
+
+        let _ = daemon.update(Message::SurfaceClosed(closed));
+        // The stack's animation tick must not bring it straight back: with no
+        // screen, the compositor would close each new one too.
+        let _ = daemon.update(Message::Toast(modules::toast::Message::Tick));
+
+        assert_no_toast_surface(&daemon);
+        assert_eq!(daemon.toasts.hovered(), None);
+
+        let _ = daemon.update(Message::Notify(urgent_request(2, "power")));
+        assert_ne!(daemon.toast_surface, Some(closed));
+        assert_toast_surface_restored(&mut daemon);
+    }
+
+    #[test]
+    fn opening_and_closing_the_centre_brings_a_closed_toast_surface_back() {
+        let mut daemon = daemon_with_urgent_toast();
+        let closed = daemon.toast_surface.expect("mapped");
+        let _ = daemon.update(Message::SurfaceClosed(closed));
+
+        let _ = daemon.update(Message::OpenCentre);
+        let _ = daemon.update(Message::CloseCentre);
+
+        assert_toast_surface_restored(&mut daemon);
+    }
+
+    #[test]
+    fn a_close_event_for_a_toast_surface_we_replaced_changes_nothing() {
+        let mut daemon = daemon_with_urgent_toast();
+        let replaced = daemon.toast_surface.expect("mapped");
+        let _ = daemon.on_theme_changed(Arc::new(larger_text_theme()));
+        let live = daemon.toast_surface.expect("respawned taller");
+        assert_ne!(live, replaced);
+
+        let _ = daemon.update(Message::SurfaceClosed(replaced));
+
+        assert_eq!(daemon.toast_surface, Some(live));
+        assert_toast_surface_restored(&mut daemon);
+    }
+
+    #[test]
+    fn a_close_event_for_a_centre_surface_we_replaced_changes_nothing() {
+        let mut daemon = daemon_with_urgent_toast();
+        daemon.centre_clamp = CentreClamp::Unknown;
+        let _ = daemon.update(Message::OpenCentre);
+        let measuring = centre_id(&daemon);
+        let _ = daemon.update(Message::SurfaceSized(measuring, 900));
+        let live = centre_id(&daemon);
+
+        let _ = daemon.update(Message::SurfaceClosed(measuring));
+
+        assert!(daemon.centre.is_open());
+        assert_eq!(centre_id(&daemon), live);
+        assert_no_toast_surface(&daemon);
+    }
+
+    #[test]
+    fn a_close_event_after_we_closed_the_centre_changes_nothing() {
+        let mut daemon = daemon_with_urgent_toast();
+        let _ = daemon.update(Message::OpenCentre);
+        let removed = centre_id(&daemon);
+        let _ = daemon.update(Message::CloseCentre);
+        let toast = daemon.toast_surface;
+
+        let _ = daemon.update(Message::SurfaceClosed(removed));
+
+        assert_eq!(daemon.toast_surface, toast);
+        assert_toast_surface_restored(&mut daemon);
+    }
+
+    // ------------------------------------------------------------------
+    // A screen is removed
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn removing_a_screen_closes_the_centre_and_shows_the_toast_again() {
+        let mut daemon = daemon_with_urgent_toast();
+        let _ = daemon.update(Message::OpenCentre);
+        let lost = centre_id(&daemon);
+
+        let _ = daemon.update(Message::OutputRemoved);
+        // In case it is reported as well, after all.
+        let _ = daemon.update(Message::SurfaceClosed(lost));
+
+        assert_centre_closed(&daemon);
+        assert_toast_surface_restored(&mut daemon);
+    }
+
+    #[test]
+    fn removing_a_screen_respawns_the_toast_surface() {
+        let mut daemon = daemon_with_urgent_toast();
+        let old = daemon.toast_surface.expect("mapped");
+
+        let _ = daemon.update(Message::OutputRemoved);
+
+        assert_ne!(daemon.toast_surface, Some(old));
+        assert!(!daemon.windows.contains_key(&old));
+        assert_toast_surface_restored(&mut daemon);
+    }
+
+    #[test]
+    fn removing_a_screen_with_nothing_shown_maps_nothing() {
+        let mut daemon = boot_daemon();
+
+        let _ = daemon.update(Message::OutputRemoved);
+
+        assert!(daemon.windows.is_empty());
+    }
+
+    /// The tasks `sync_control_state` returns run at the same time, so the
+    /// snapshot must be stored before any of them starts.
+    #[test]
+    fn a_newer_state_is_stored_at_once_and_no_task_can_replace_it() {
+        let mut daemon = boot_daemon();
+        let state = dbus::SharedControlState::default();
+        daemon.control_state = Some(state.clone());
+
+        daemon.dnd_manual = false;
+        let older = daemon.sync_control_state();
+        daemon.dnd_manual = true;
+        let newer = daemon.sync_control_state();
+
+        assert!(state.lock().expect("lock").dnd_manual);
+        // Neither task has run, and neither holds a snapshot to write later.
+        drop((newer, older));
     }
 
     #[test]
