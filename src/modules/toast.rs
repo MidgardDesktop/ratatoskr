@@ -470,10 +470,13 @@ impl Toasts {
         };
         let policy = invoke_action_policy(entry.notification.resident);
 
-        if self.hovered == Some(id) {
-            self.hovered = None;
-        }
+        // A card that stays on screen is still under the pointer and still
+        // paused. Forgetting it here would leave `release_hover` nothing to
+        // resume when the surface is replaced.
         if policy.close_after {
+            if self.hovered == Some(id) {
+                self.hovered = None;
+            }
             store.dismiss_toast(id);
         }
 
@@ -1330,6 +1333,26 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(store.expire_toasts(left + whole, &limits), vec![1]);
+    }
+
+    #[test]
+    fn a_card_left_during_its_entrance_carries_on_from_where_it_is() {
+        let t = theme();
+        let (mut store, limits, start) = timed_store(&t, -1);
+        let entrance = ms(u64::from(t.motion.toast_in.duration));
+        let mut toasts = Toasts::default();
+
+        toasts.update(
+            Message::Hovered(1),
+            &mut store,
+            &limits,
+            start + entrance / 4,
+        );
+        let left = start + entrance / 2;
+        toasts.update(Message::Unhovered(1), &mut store, &limits, left);
+
+        assert_eq!(elapsed(&store, left), entrance / 2);
+        assert_eq!(elapsed(&store, start + entrance * 2), entrance * 2);
     }
 
     #[test]

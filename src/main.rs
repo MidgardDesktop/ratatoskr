@@ -2800,6 +2800,63 @@ mod tests {
         assert!(daemon.store.expire_toasts(later, &daemon.limits).is_empty());
     }
 
+    /// A daemon whose one toast stays open after its action, was clicked on
+    /// that action and is still under the pointer.
+    fn daemon_with_clicked_resident_toast() -> Daemon {
+        let mut daemon = boot_daemon();
+        let _ = daemon.on_notify(NotifyRequest {
+            replaces_id: 0,
+            resident: true,
+            ..update_with_a_button()
+        });
+        let _ = daemon.update(Message::Toast(modules::toast::Message::Hovered(1)));
+        let _ = daemon.update(Message::Toast(modules::toast::Message::ActionClicked(
+            1,
+            "open".to_string(),
+        )));
+        daemon
+    }
+
+    #[test]
+    fn a_clicked_resident_toast_stays_paused_until_the_pointer_leaves() {
+        let mut daemon = daemon_with_clicked_resident_toast();
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert!(daemon.store.expire_toasts(later, &daemon.limits).is_empty());
+
+        let _ = daemon.update(Message::Toast(modules::toast::Message::Unhovered(1)));
+
+        assert_eq!(daemon.store.expire_toasts(later, &daemon.limits), vec![1]);
+    }
+
+    #[test]
+    fn a_clicked_resident_toast_counts_down_after_a_shorter_update() {
+        let mut daemon = daemon_with_clicked_resident_toast();
+        let before = toast_height(&daemon);
+
+        let _ = daemon.on_notify(NotifyRequest {
+            replaces_id: 1,
+            resident: true,
+            ..notify_request(1, "slack")
+        });
+
+        assert!(toast_height(&daemon) < before);
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(daemon.store.expire_toasts(later, &daemon.limits), vec![1]);
+    }
+
+    #[test]
+    fn a_clicked_resident_toast_counts_down_after_another_card_arrives() {
+        let mut daemon = daemon_with_clicked_resident_toast();
+
+        let _ = daemon.on_notify(notify_request(2, "mail"));
+
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(
+            daemon.store.expire_toasts(later, &daemon.limits),
+            vec![1, 2]
+        );
+    }
+
     #[test]
     fn an_update_during_do_not_disturb_resizes_the_popup_on_screen() {
         let mut daemon = toast_daemon();
