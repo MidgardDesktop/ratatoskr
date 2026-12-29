@@ -992,7 +992,8 @@ impl Daemon {
         // not move, so it never re-entered anything), so the card would
         // silently resume counting down under a hovering pointer. Re-pausing
         // whatever the pointer is on closes that hole; `pause_toast` is a
-        // no-op for an id that is not on screen or is already paused.
+        // no-op for an id that is not on screen or is already paused. If the
+        // height changes, `sync_toast_surface` releases it again below.
         if let Some(hovered) = self.toasts.hovered() {
             self.store.pause_toast(hovered, now);
         }
@@ -1000,10 +1001,11 @@ impl Daemon {
         // A new card is a new reason to ask for a toast surface.
         self.toast_surface_refused = false;
 
-        // Both surfaces. A push always lands in history — even one
-        // suppressed by do-not-disturb, which touches the toast stack not at
-        // all — so an open centre has just grown a row and needs to be
-        // respawned a card taller. A changed setting, a changed theme and
+        // Both surfaces. A push always lands in history, even one
+        // suppressed by do-not-disturb (which adds nothing to the stack, though
+        // a `replaces_id` update still changes the toast it names), so an open
+        // centre may have grown a row and need to be respawned a card
+        // taller. A changed setting, a changed theme and
         // the end of the history load can also change the centre's height
         // without the user touching it; each of those syncs it too.
         // `NotificationCount` (history length) grows only here and when
@@ -1193,7 +1195,13 @@ impl Daemon {
         self.toast_geometry = needed;
 
         let remove = match self.toast_surface.take() {
-            Some(id) => self.remove_surface(id),
+            Some(id) => {
+                // A removed surface sends no `Unhovered`, and the card may
+                // not be under the pointer on the new one. If it is, the new
+                // surface's own hover-enter pauses it again.
+                self.toasts.release_hover(&mut self.store, Instant::now());
+                self.remove_surface(id)
+            }
             None => Task::none(),
         };
         let Some(geometry) = needed else {
@@ -2612,6 +2620,63 @@ mod tests {
             actions: unpack_actions(&strings(&["open", "Open"])),
             ..notify_request(1, "slack")
         }
+    }
+
+    /// A daemon whose one toast has a button and is under the pointer.
+    fn daemon_with_hovered_tall_toast() -> Daemon {
+        let mut daemon = boot_daemon();
+        let _ = daemon.on_notify(NotifyRequest {
+            replaces_id: 0,
+            ..update_with_a_button()
+        });
+        let _ = daemon.update(Message::Toast(modules::toast::Message::Hovered(1)));
+        daemon
+    }
+
+    /// The surface is mapped afresh under the pointer, so no `Unhovered`
+    /// follows, and the pointer may not be on the shorter card at all.
+    #[test]
+    fn a_shorter_update_releases_a_hovered_toast() {
+        let mut daemon = daemon_with_hovered_tall_toast();
+        let before = toast_height(&daemon);
+
+        let _ = daemon.on_notify(NotifyRequest {
+            replaces_id: 1,
+            ..notify_request(1, "slack")
+        });
+
+        assert!(toast_height(&daemon) < before);
+        assert_eq!(daemon.toasts.hovered(), None);
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(daemon.store.expire_toasts(later, &daemon.limits), vec![1]);
+    }
+
+    #[test]
+    fn a_new_card_releases_a_hovered_toast() {
+        let mut daemon = daemon_with_hovered_tall_toast();
+
+        let _ = daemon.on_notify(notify_request(2, "mail"));
+
+        assert_eq!(daemon.toasts.hovered(), None);
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(
+            daemon.store.expire_toasts(later, &daemon.limits),
+            vec![1, 2]
+        );
+    }
+
+    /// No new surface, so the pointer is still on the card.
+    #[test]
+    fn an_update_of_the_same_height_keeps_a_hovered_toast_paused() {
+        let mut daemon = daemon_with_hovered_tall_toast();
+        let mapped = daemon.toast_surface;
+
+        let _ = daemon.on_notify(update_with_a_button());
+
+        assert_eq!(daemon.toast_surface, mapped);
+        assert_eq!(daemon.toasts.hovered(), Some(1));
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert!(daemon.store.expire_toasts(later, &daemon.limits).is_empty());
     }
 
     #[test]
