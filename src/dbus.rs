@@ -416,12 +416,12 @@ impl NotificationsService {
 // borrow `main.rs`'s `Daemon` (it runs on the zbus object server, dispatched
 // from wherever a bus call arrives), so the two sides share a small
 // `Arc<Mutex<_>>` snapshot instead — `Daemon::sync_control_state` writes it
-// (through [`store_control_state`]) every time the daemon's own state changes, and the property getters below
-// only ever read it. Four plain fields behind one lock, not four atomics,
-// because every write updates all four together (see
-// `Daemon::control_state_snapshot`) and a torn read across four independent
-// atomics could hand a caller a `DndActive` computed against a `DndManual`
-// from a different moment.
+// (through [`store_control_state`]) every time the daemon's own state changes,
+// and the property getters below only ever read it. Four plain fields behind
+// one lock, not four atomics, because every write updates all four together
+// (see `Daemon::control_state_snapshot`) and a torn read across four
+// independent atomics could hand a caller a `DndActive` computed against a
+// `DndManual` from a different moment.
 // ============================================================================
 
 /// A frozen instant of `io.nodetwo.Midgard.Notifications1`'s four properties.

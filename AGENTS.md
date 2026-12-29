@@ -172,8 +172,9 @@ stage and says so in its handoff. A stale AGENTS.md is a bug.
 > `main.rs` on `Message::BusReady`; `ControlService`'s property getters only
 > ever read it, `Daemon::sync_control_state` is the only writer.
 > `dbus::ControlState::changed` is the pure diff (unit-tested) that decides
-> which properties actually changed since the last write; `dbus::
-> sync_control_state` writes the new snapshot then calls the zbus-generated
+> which properties actually changed since the last write;
+> `dbus::store_control_state` writes the new snapshot in `update`, then
+> `dbus::announce_control_state`, in a task, calls the zbus-generated
 > `<property>_changed(emitter)` once per changed property, via
 > `connection.object_server().interface::<_, ControlService>(path)` (the
 > same `InterfaceRef` pattern zbus's own `issue_310` regression test uses —
@@ -261,8 +262,9 @@ session. Surfaces do draw on one (confirmed by Jordan, 2026-12-25).
     running, expiry still sends `NotificationClosed(id, 1)`, and what is left
     is shown when neither reason holds. Every path that opens or closes the
     centre, or starts or ends a recording, must call `sync_toast_surface`.
-    Unmapping sends no hover-leave, so that function also releases a hovered
-    card.
+    Unmapping or respawning sends no hover-leave, so that function also
+    releases a hovered card. A card still under the pointer is paused again by
+    the new surface's hover-enter.
   - `Centre`: exists only while open, `KeyboardInteractivity::OnDemand`,
     closes on Escape, focus loss and when the compositor closes it, height hugs content via a pure
     `centre_height(theme, &model)` clamped to `output_height − 98`.
@@ -355,9 +357,10 @@ session. Surfaces do draw on one (confirmed by Jordan, 2026-12-25).
   its first frame, so the first frames can still show a toast. Suppressed
   notifications still land in history and add nothing to the stack, but a
   suppressed `replaces_id` update of a toast that is in the stack gives that
-  toast the new content and restarts its clock. `recording` turns on for `RecordingStarted` and off for
-  **either** `RecordingFinished` or `Error` (a failed recording emits one or
-  the other, never both — `modules::capture_bridge`'s module doc comment),
+  toast the new content and restarts its clock. `recording` turns on for
+  `RecordingStarted` and off for **either** `RecordingFinished` or `Error`
+  (a failed recording emits one or the other, never both —
+  `modules::capture_bridge`'s module doc comment),
   plus a `NameOwnerChanged` leak guard if `saola-capture` vanishes off the
   bus while it was on.
 
