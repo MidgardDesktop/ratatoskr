@@ -985,6 +985,12 @@ impl Daemon {
         // environment this daemon's manual testing runs in (see the Stage 5
         // handoff's "pixels" section).
         let action_count = notification.actions.len();
+        // Where the card under the pointer is in the stack, to find it again
+        // if it changes its id below.
+        let hovered = self.toasts.hovered().and_then(|id| {
+            let at = self.store.toasts().iter();
+            at.map(|toast| toast.notification.id).position(|t| t == id)
+        });
         let effect = self
             .store
             .notify(notification, replaces_id, suppress, now, &self.limits);
@@ -996,16 +1002,19 @@ impl Daemon {
             "ratatoskr: notification stored"
         );
 
-        // Style guide §6: a replaced card "resets the clock" — and a reset
-        // stopwatch is a *running* one. If the pointer is sitting still on
-        // that card, no further `Hovered` will ever arrive (the pointer did
-        // not move, so it never re-entered anything), so the card would
-        // silently resume counting down under a hovering pointer. Re-pausing
-        // whatever the pointer is on closes that hole; `pause_toast` is a
-        // no-op for an id that is not on screen or is already paused. If the
-        // height changes, `sync_toast_surface` releases it again below.
+        // The same app's next notification takes over its card under a new
+        // id, and the pointer is still on that card.
+        if effect == store::NotifyEffect::SameAppReplacedToast
+            && let Some(toast) = hovered.and_then(|at| self.store.toasts().get(at))
+        {
+            self.toasts.follow_hover(toast.notification.id);
+        }
+        // A replaced card keeps its pause (see `store::Stopwatch::restart`).
+        // This covers a card that is new to the stack under the hovered id.
+        // A no-op for an id that is not on screen. If the height changes,
+        // `sync_toast_surface` releases the hover again below.
         if let Some(hovered) = self.toasts.hovered() {
-            self.store.pause_toast(hovered, now);
+            self.store.pause_toast(hovered, now, &self.limits);
         }
 
         // A new card is a new reason to ask for a toast surface.
@@ -1593,6 +1602,7 @@ fn limits_from(theme: &Theme, config: &config::NotificationsConfig) -> store::Li
         icon_tile: theme.sizes.icon_tile,
         toast_idle_ms: BEHAVIOUR.toast_idle,
         toast_envelope_ms: modules::toast::envelope(theme).as_millis() as u32,
+        toast_entrance_ms: theme.motion.toast_in.duration,
         toast_max_stack: usize::from(BEHAVIOUR.toast_max_stack),
         history_cap: config.history_cap,
     }
@@ -2737,6 +2747,114 @@ mod tests {
         assert_eq!(daemon.toasts.hovered(), Some(1));
         let later = Instant::now() + Duration::from_secs(3600);
         assert!(daemon.store.expire_toasts(later, &daemon.limits).is_empty());
+    }
+
+    /// How the first card on screen is drawn at `now`: its opacity and how
+    /// far it still has to slide.
+    fn drawn(daemon: &Daemon, now: Instant) -> (f32, f32) {
+        let entry = &daemon.store.toasts()[0];
+        let elapsed = entry.stopwatch.elapsed(now);
+        let policy = modules::toast::rest_policy(&entry.notification);
+        (
+            modules::toast::card_alpha(&daemon.theme, policy, elapsed),
+            modules::toast::slide_offset(&daemon.theme, elapsed),
+        )
+    }
+
+    #[test]
+    fn a_popup_hovered_during_its_entrance_finishes_it_and_stays() {
+        let mut daemon = toast_daemon();
+        let _ = daemon.update(Message::Toast(modules::toast::Message::Hovered(1)));
+
+        let later = Instant::now() + Duration::from_secs(3600);
+
+        assert_eq!(drawn(&daemon, later), (1.0, 0.0));
+        assert!(daemon.store.expire_toasts(later, &daemon.limits).is_empty());
+    }
+
+    #[test]
+    fn an_update_of_a_hovered_popup_is_shown_at_once() {
+        let mut daemon = daemon_with_hovered_tall_toast();
+
+        let _ = daemon.on_notify(update_with_a_button());
+
+        assert_eq!(drawn(&daemon, Instant::now()), (1.0, 0.0));
+    }
+
+    /// The same app's next notification takes over the card, and the pointer
+    /// is still on it.
+    #[test]
+    fn a_hovered_card_taken_over_by_its_app_stays_visible_and_paused() {
+        let mut daemon = daemon_with_hovered_tall_toast();
+
+        let _ = daemon.on_notify(NotifyRequest {
+            id: 2,
+            replaces_id: 0,
+            ..update_with_a_button()
+        });
+
+        let now = Instant::now();
+        assert_eq!(drawn(&daemon, now), (1.0, 0.0));
+        assert_eq!(daemon.toasts.hovered(), Some(2));
+        let later = now + Duration::from_secs(3600);
+        assert!(daemon.store.expire_toasts(later, &daemon.limits).is_empty());
+    }
+
+    /// A daemon whose one toast stays open after its action, was clicked on
+    /// that action and is still under the pointer.
+    fn daemon_with_clicked_resident_toast() -> Daemon {
+        let mut daemon = boot_daemon();
+        let _ = daemon.on_notify(NotifyRequest {
+            replaces_id: 0,
+            resident: true,
+            ..update_with_a_button()
+        });
+        let _ = daemon.update(Message::Toast(modules::toast::Message::Hovered(1)));
+        let _ = daemon.update(Message::Toast(modules::toast::Message::ActionClicked(
+            1,
+            "open".to_string(),
+        )));
+        daemon
+    }
+
+    #[test]
+    fn a_clicked_resident_toast_stays_paused_until_the_pointer_leaves() {
+        let mut daemon = daemon_with_clicked_resident_toast();
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert!(daemon.store.expire_toasts(later, &daemon.limits).is_empty());
+
+        let _ = daemon.update(Message::Toast(modules::toast::Message::Unhovered(1)));
+
+        assert_eq!(daemon.store.expire_toasts(later, &daemon.limits), vec![1]);
+    }
+
+    #[test]
+    fn a_clicked_resident_toast_counts_down_after_a_shorter_update() {
+        let mut daemon = daemon_with_clicked_resident_toast();
+        let before = toast_height(&daemon);
+
+        let _ = daemon.on_notify(NotifyRequest {
+            replaces_id: 1,
+            resident: true,
+            ..notify_request(1, "slack")
+        });
+
+        assert!(toast_height(&daemon) < before);
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(daemon.store.expire_toasts(later, &daemon.limits), vec![1]);
+    }
+
+    #[test]
+    fn a_clicked_resident_toast_counts_down_after_another_card_arrives() {
+        let mut daemon = daemon_with_clicked_resident_toast();
+
+        let _ = daemon.on_notify(notify_request(2, "mail"));
+
+        let later = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(
+            daemon.store.expire_toasts(later, &daemon.limits),
+            vec![1, 2]
+        );
     }
 
     #[test]

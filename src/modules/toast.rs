@@ -296,7 +296,8 @@ pub enum Message {
     /// "Tick wakes the update, it doesn't carry the clock" shape
     /// saola-capture's toast and flash modules use.
     Tick,
-    /// The pointer entered a card. Pauses **that card only** — §6's "hover
+    /// The pointer entered a card. Pauses the countdown of **that card
+    /// only**, not its entrance ([`Store::pause_toast`]) — §6's "hover
     /// pauses both" reads naturally as "the one you are pointing at", and
     /// per-card pause is what a `mouse_area` around a single card can
     /// express without the stack having to know which card is "the" one.
@@ -370,6 +371,13 @@ impl Toasts {
         self.hovered
     }
 
+    /// The card under the pointer now shows the notification `id`: its app
+    /// sent a new one, which took the card over. The pointer has not moved,
+    /// so no `Hovered` will say so.
+    pub fn follow_hover(&mut self, id: u32) {
+        self.hovered = Some(id);
+    }
+
     /// Forgets the hovered card and restarts its clock. For when the surface
     /// goes away under the pointer.
     pub fn release_hover(&mut self, store: &mut Store, now: Instant) {
@@ -401,7 +409,7 @@ impl Toasts {
             }
             Message::Hovered(id) => {
                 self.hovered = Some(id);
-                store.pause_toast(id, now);
+                store.pause_toast(id, now, limits);
                 Action::None
             }
             Message::Unhovered(id) => {
@@ -462,10 +470,13 @@ impl Toasts {
         };
         let policy = invoke_action_policy(entry.notification.resident);
 
-        if self.hovered == Some(id) {
-            self.hovered = None;
-        }
+        // A card that stays on screen is still under the pointer and still
+        // paused. Forgetting it here would leave `release_hover` nothing to
+        // resume when the surface is replaced.
         if policy.close_after {
+            if self.hovered == Some(id) {
+                self.hovered = None;
+            }
             store.dismiss_toast(id);
         }
 
@@ -1087,6 +1098,7 @@ mod tests {
             icon_tile: 36.0,
             toast_idle_ms: 5000,
             toast_envelope_ms: 0,
+            toast_entrance_ms: 0,
             toast_max_stack: 3,
             history_cap: 100,
         }
@@ -1269,6 +1281,125 @@ mod tests {
             toasts.hovered(),
             None,
             "the card the pointer was on just left the screen"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // A card under the pointer
+    // ------------------------------------------------------------------
+
+    /// One default card pushed at the returned time, with the limits of
+    /// `theme`.
+    fn timed_store(theme: &Theme, expire_timeout: i32) -> (Store, crate::store::Limits, Instant) {
+        let limits = crate::store::Limits {
+            toast_entrance_ms: theme.motion.toast_in.duration,
+            toast_envelope_ms: as_millis_u32(envelope(theme)),
+            ..limits()
+        };
+        let mut store = Store::new();
+        let start = Instant::now();
+        let card = notification(1, Urgency::Normal, expire_timeout);
+        store.notify(card, 0, false, start, &limits);
+        (store, limits, start)
+    }
+
+    fn elapsed(store: &Store, now: Instant) -> Duration {
+        store.toasts()[0].stopwatch.elapsed(now)
+    }
+
+    #[test]
+    fn a_card_hovered_during_its_entrance_counts_its_whole_rest_after_the_leave() {
+        let t = theme();
+        let (mut store, limits, start) = timed_store(&t, -1);
+        let entrance = ms(u64::from(t.motion.toast_in.duration));
+        let mut toasts = Toasts::default();
+
+        toasts.update(
+            Message::Hovered(1),
+            &mut store,
+            &limits,
+            start + entrance / 2,
+        );
+        assert_eq!(elapsed(&store, start + entrance / 2), entrance / 2);
+        let left = start + Duration::from_secs(60);
+        assert_eq!(elapsed(&store, left), entrance);
+
+        toasts.update(Message::Unhovered(1), &mut store, &limits, left);
+        assert_eq!(elapsed(&store, left), entrance, "no jump");
+        let whole = ms(u64::from(limits.toast_idle_ms)) + envelope(&t) - entrance;
+        assert!(
+            store
+                .expire_toasts(left + whole - ms(1), &limits)
+                .is_empty()
+        );
+        assert_eq!(store.expire_toasts(left + whole, &limits), vec![1]);
+    }
+
+    #[test]
+    fn a_card_left_during_its_entrance_carries_on_from_where_it_is() {
+        let t = theme();
+        let (mut store, limits, start) = timed_store(&t, -1);
+        let entrance = ms(u64::from(t.motion.toast_in.duration));
+        let mut toasts = Toasts::default();
+
+        toasts.update(
+            Message::Hovered(1),
+            &mut store,
+            &limits,
+            start + entrance / 4,
+        );
+        let left = start + entrance / 2;
+        toasts.update(Message::Unhovered(1), &mut store, &limits, left);
+
+        assert_eq!(elapsed(&store, left), entrance / 2);
+        assert_eq!(elapsed(&store, start + entrance * 2), entrance * 2);
+    }
+
+    #[test]
+    fn a_card_hovered_while_it_fades_out_comes_back_in_full() {
+        let t = theme();
+        let (mut store, limits, start) = timed_store(&t, -1);
+        let policy = rest_policy(&store.toasts()[0].notification);
+        let entrance = ms(u64::from(t.motion.toast_in.duration));
+        let rested = entrance + ms(u64::from(limits.toast_idle_ms));
+        let fading = start + rested + ms(u64::from(t.motion.toast_out.duration)) / 2;
+        assert!(card_alpha(&t, policy, elapsed(&store, fading)) < 1.0);
+        let mut toasts = Toasts::default();
+
+        toasts.update(Message::Hovered(1), &mut store, &limits, fading);
+
+        let later = fading + Duration::from_secs(60);
+        assert_eq!(card_alpha(&t, policy, elapsed(&store, later)), 1.0);
+        assert_eq!(life_fraction(&t, policy, elapsed(&store, later)), Some(0.0));
+        assert!(store.expire_toasts(later, &limits).is_empty());
+    }
+
+    #[test]
+    fn a_hovered_card_never_expires_in_a_theme_without_an_exit() {
+        let mut t = theme();
+        t.motion.toast_in.duration = 0;
+        t.motion.toast_out.duration = 0;
+        let (mut store, limits, start) = timed_store(&t, -1);
+        let mut toasts = Toasts::default();
+        let late = start + Duration::from_secs(60);
+
+        toasts.update(Message::Hovered(1), &mut store, &limits, late);
+
+        assert!(store.expire_toasts(late, &limits).is_empty());
+    }
+
+    #[test]
+    fn a_card_that_never_expires_finishes_its_entrance_under_the_pointer() {
+        let t = theme();
+        let (mut store, limits, start) = timed_store(&t, 0);
+        let mut toasts = Toasts::default();
+
+        toasts.update(Message::Hovered(1), &mut store, &limits, start);
+
+        let later = start + Duration::from_secs(60);
+        assert_eq!(
+            elapsed(&store, later),
+            ms(u64::from(t.motion.toast_in.duration))
         );
     }
 
