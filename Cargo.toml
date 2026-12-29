@@ -233,3 +233,9 @@ tokio = { version = "1", default-features = false, features = [
 # with full debuginfo and fast incremental rebuilds; `--release` builds are
 # unaffected (they were always optimized).
 opt-level = 3
+
+# `p2p` (2026-12-28), for tests only: a private connection over a socket pair,
+# so a test can read `PropertiesChanged` signals without a D-Bus bus. A
+# disposable `dbus-daemon` lost: it needs the program on the test machine.
+[dev-dependencies]
+zbus = { version = "5", default-features = false, features = ["tokio", "p2p"] }
