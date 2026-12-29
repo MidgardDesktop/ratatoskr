@@ -306,6 +306,11 @@ session. Surfaces do draw on one (confirmed by Jordan, 2026-12-25).
   never answers the bus. Signals are emitted from `update` via
   `Task::future` + the interface's `SignalEmitter` once `BusReady`
   delivers the connection.
+  - Tasks run at the same time, in no set order. Never let one write shared
+    state from a snapshot: `update` stores the control properties itself
+    (`dbus::store_control_state`), and the task only announces them.
+  - `dbus::announce_control_state` holds the interface mutably, so that two
+    announcements cannot send an older value last.
 - **History on disk**: `src/history.rs` has a thread that owns the SQLite
   database; nothing on the UI thread waits for it.
   - The store does no I/O. Each method that changes history notes a

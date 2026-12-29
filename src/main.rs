@@ -1436,9 +1436,9 @@ impl Daemon {
         }
     }
 
-    /// Pushes [`Self::control_state_snapshot`] into the shared snapshot
-    /// [`dbus::ControlService`]'s property getters read, and emits
-    /// `PropertiesChanged` for whichever properties actually changed. A
+    /// Stores [`Self::control_state_snapshot`] in the shared snapshot
+    /// [`dbus::ControlService`]'s property getters read, at once, and returns
+    /// a task that emits `PropertiesChanged` for whichever properties changed. A
     /// no-op — cheaply, before any `Task` is spawned — until `BusReady` has
     /// arrived (see [`Self::control_state`]'s doc comment), and every call
     /// site above is a message arm that can plausibly change one of the
@@ -1448,28 +1448,30 @@ impl Daemon {
     /// (`DndActive`), and every centre open/close path, including Escape
     /// and focus-loss (`CentreOpen`).
     fn sync_control_state(&self) -> Task<Message> {
-        let (Some(connection), Some(state)) = (self.connection.clone(), self.control_state.clone())
-        else {
+        let Some(state) = self.control_state.as_ref() else {
             return Task::none();
         };
 
-        let new = self.control_state_snapshot();
+        // Stored here and not in the task below: see `store_control_state`.
+        let changed = dbus::store_control_state(state, self.control_state_snapshot());
+        if changed.is_empty() {
+            return Task::none();
+        }
+        tracing::debug!(
+            ?changed,
+            "ratatoskr: io.nodetwo.Midgard.Notifications1 properties changed"
+        );
+
+        let Some(connection) = self.connection.clone() else {
+            return Task::none();
+        };
         Task::future(async move {
-            match dbus::sync_control_state(&connection, &state, new).await {
-                Ok(changed) if !changed.is_empty() => {
-                    tracing::debug!(
-                        ?changed,
-                        "ratatoskr: io.nodetwo.Midgard.Notifications1 properties changed"
-                    );
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "ratatoskr: could not emit PropertiesChanged for \
-                         io.nodetwo.Midgard.Notifications1"
-                    );
-                }
+            if let Err(err) = dbus::announce_control_state(&connection, &changed).await {
+                tracing::warn!(
+                    error = %err,
+                    "ratatoskr: could not emit PropertiesChanged for \
+                     io.nodetwo.Midgard.Notifications1"
+                );
             }
         })
         .discard()
@@ -3623,6 +3625,24 @@ mod tests {
         let _ = daemon.update(Message::OutputRemoved);
 
         assert!(daemon.windows.is_empty());
+    }
+
+    /// The tasks `sync_control_state` returns run at the same time, so the
+    /// snapshot must be stored before any of them starts.
+    #[test]
+    fn a_newer_state_is_stored_at_once_and_no_task_can_replace_it() {
+        let mut daemon = boot_daemon();
+        let state = dbus::SharedControlState::default();
+        daemon.control_state = Some(state.clone());
+
+        daemon.dnd_manual = false;
+        let older = daemon.sync_control_state();
+        daemon.dnd_manual = true;
+        let newer = daemon.sync_control_state();
+
+        assert!(state.lock().expect("lock").dnd_manual);
+        // Neither task has run, and neither holds a snapshot to write later.
+        drop((newer, older));
     }
 
     #[test]
